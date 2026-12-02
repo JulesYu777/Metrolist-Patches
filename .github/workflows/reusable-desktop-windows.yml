@@ -4,7 +4,7 @@ on:
   workflow_call:
     inputs:
       run-verification:
-        description: Run tests and launch checks, disabled only after the release gate succeeds
+        description: Run unit tests, disabled only after the release gate succeeds; final ZIP launch checks always run
         required: false
         default: true
         type: boolean
@@ -57,7 +57,7 @@ jobs:
       matrix:
         include:
           - arch: x64
-            runner: blacksmith-4vcpu-windows-2025
+            runner: windows-latest
             rid: win-x64
             zip: Metrolist-Desktop-Windows.zip
             machine: '8664'
@@ -241,7 +241,6 @@ jobs:
           }
 
       - name: Smoke test Windows portable package
-        if: inputs.run-verification
         id: smoke
         timeout-minutes: 3
         shell: pwsh

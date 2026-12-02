@@ -164,6 +164,40 @@ class ReleaseGateTest(unittest.TestCase):
     def test_accepts_a_successful_trusted_check(self):
         self.assertEqual(self.verify(), self.run["html_url"])
 
+    def test_windows_requires_executed_backend_and_credential_checks(self):
+        self.run["path"] = ".github/workflows/verify-windows.yml"
+        self.job["name"] = "Windows backend tests"
+        steps = ["Test Windows backend", "Verify Windows credential test ran"]
+        self.job["steps"] = [{"name": name, "conclusion": "success"} for name in steps]
+        self.assertEqual(
+            release.verify_run("test/repo", self.sha, *release.CHECKS["windows"], self.api),
+            self.run["html_url"],
+        )
+        for status in ("skipped", "failure"):
+            for index in range(len(steps)):
+                with self.subTest(status=status, step=steps[index]):
+                    self.job["steps"][index]["conclusion"] = status
+                    with self.assertRaisesRegex(ValueError, "lacks Windows backend verification"):
+                        release.verify_run("test/repo", self.sha, *release.CHECKS["windows"], self.api)
+                    self.job["steps"][index]["conclusion"] = "success"
+        self.job["steps"] = []
+        with self.assertRaisesRegex(ValueError, "lacks Windows backend verification"):
+            release.verify_run("test/repo", self.sha, *release.CHECKS["windows"], self.api)
+
+    def test_release_requires_windows_even_for_non_windows_changes(self):
+        calls = []
+        def verify(repository, sha, workflow, job, required):
+            calls.append((workflow, job, required))
+            return "https://github.com/test/run/12"
+        with patch.object(release, "git", return_value="source"), \
+                patch.object(release, "source_commit", return_value="source"), \
+                patch.object(release, "changed_paths", return_value=["androidApp/Player.kt"]), \
+                patch.object(release, "verify_run", side_effect=verify), \
+                patch.dict(os.environ, {"GITHUB_REPOSITORY": "test/repo"}), \
+                patch("builtins.print"):
+            release.main()
+        self.assertIn(("verify-windows.yml", "Windows backend tests", True), calls)
+
     def test_rejects_wrong_revision_branch_event_and_workflow(self):
         for key, value in (("head_sha", "b" * 40), ("head_branch", "feature"), ("event", "pull_request"),
                            ("path", ".github/workflows/fake.yml"), ("status", "in_progress"), ("conclusion", "failure")):
@@ -304,9 +338,10 @@ class ReleaseGateTest(unittest.TestCase):
                         sys.exit(1)
                     if '/workflows/' in path:
                         runs = []
-                        if 'ci.yml' in path and 'head_sha={source}' in path:
+                        workflow = path.split('/workflows/')[1].split('/')[0]
+                        if workflow in ('ci.yml', 'verify-windows.yml') and 'head_sha={source}' in path:
                             runs = [dict(id=12, head_sha='{source}', head_branch='main', event='push',
-                                         path='.github/workflows/ci.yml', run_number=7,
+                                         path='.github/workflows/' + workflow, run_number=7,
                                          status='completed', conclusion='failure' if os.environ.get('CHECK_FAILED') else 'success',
                                          html_url='https://github.com/test/run/12')]
                         print(json.dumps([dict(workflow_runs=runs)]))
@@ -314,6 +349,10 @@ class ReleaseGateTest(unittest.TestCase):
                         print(json.dumps([dict(jobs=[dict(name='Android / APK', conclusion='success',
                             check_run_url='https://api.github.com/repos/test/repo/check-runs/42',
                             steps=[dict(name='Test Android string generation', conclusion='success')]),
+                            dict(name='Windows backend tests', conclusion='success',
+                            check_run_url='https://api.github.com/repos/test/repo/check-runs/44',
+                            steps=[dict(name='Test Windows backend', conclusion='success'),
+                                   dict(name='Verify Windows credential test ran', conclusion='success')]),
                             dict(name='Select checks and repository checks', conclusion='success',
                             check_run_url='https://api.github.com/repos/test/repo/check-runs/43')])]))
                     else:

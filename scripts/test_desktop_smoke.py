@@ -141,15 +141,15 @@ while True:
             self.assertTrue((output / "app.log.1").exists())
             self.assertTrue((output / "0-hs_err_pid123.log").exists())
 
-    def test_windows_without_a_desktop_session_skips_without_launching(self):
+    def test_windows_without_a_desktop_session_fails_without_launching(self):
         with tempfile.TemporaryDirectory() as temporary:
             output = Path(temporary) / "out"
             with patch.object(smoke, "screenshot", side_effect=RuntimeError("handle is invalid")), \
                     patch.object(smoke.subprocess, "Popen") as popen, patch("builtins.print") as printed:
-                self.assertEqual(0, smoke.smoke(Path(temporary) / "Metrolist.zip", output, "win32"))
+                self.assertEqual(1, smoke.smoke(Path(temporary) / "Metrolist.zip", output, "win32"))
             popen.assert_not_called()
-            self.assertIn("skipped", (output / "result.txt").read_text())
-            self.assertTrue(printed.call_args.args[0].startswith("::warning::"))
+            self.assertIn("failed", (output / "result.txt").read_text())
+            self.assertTrue(printed.call_args.args[0].startswith("::error::"))
 
     def test_native_service_runner_uses_backend_probe_instead_of_skipping(self):
         with tempfile.TemporaryDirectory() as directory, patch.object(smoke, "desktop_available", return_value=False), patch.object(smoke, "native_backend_smoke", return_value=1) as backend:

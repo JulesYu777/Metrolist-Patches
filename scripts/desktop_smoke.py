@@ -285,10 +285,12 @@ def native_backend_smoke(package, output, system):
 def smoke(package, output, system=sys.platform, native=False, trace_java=None, trace_classpath=None, trace_agent=None, resources=None):
     output.mkdir(parents=True, exist_ok=True)
     if not desktop_available(output, system):
-        message = "Desktop launch smoke test skipped: this runner has no interactive desktop session"
+        if native:
+            return native_backend_smoke(package, output, system)
+        message = "Desktop launch smoke test failed: an interactive desktop session is required"
         (output / "result.txt").write_text(message + "\n", encoding="utf-8")
-        print(f"::warning::{message}")
-        return native_backend_smoke(package, output, system) if native else 0
+        print(f"::error::{message}")
+        return 1
     errors = []
     if native:
         # The GUI run only covers guest startup; the backend probe also resolves every generated serializer.

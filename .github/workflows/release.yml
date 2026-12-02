@@ -70,8 +70,6 @@ jobs:
           }
 
       - name: Require prior verification
-        # Maintainers can skip the gate for an urgent release by setting this repository variable.
-        if: vars.SKIP_RELEASE_VERIFICATION != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 .github/scripts/release_verification.py

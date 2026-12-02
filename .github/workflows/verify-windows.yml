@@ -1,0 +1,60 @@
+name: Windows Verification
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-verify-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  backend:
+    name: Windows backend tests
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Prepare CI Gradle
+        uses: ./.github/actions/prepare-ci-gradle
+        with:
+          cache-scope: windows-backend-x64
+          persist-configuration-cache: 'false'
+          cache-read-only: ${{ github.event_name == 'pull_request' }}
+
+      # Backend verification needs no signing, reporting or music-service credentials.
+      - name: Test Windows backend
+        shell: pwsh
+        env:
+          JAVA_TOOL_OPTIONS: -Djava.awt.headless=true
+        run: |
+          ./gradlew.bat :shared:desktopTest :desktopApp:jvmTest --no-daemon --no-configuration-cache -Pmetrolist.sourceRevision=
+          if ($LASTEXITCODE -ne 0) { throw "Windows backend tests failed" }
+
+      - name: Verify Windows credential test ran
+        shell: pwsh
+        run: |
+          python scripts/verify_windows_test_results.py shared/build/test-results/desktopTest
+          if ($LASTEXITCODE -ne 0) { throw "Windows credential verification is incomplete" }
+
+      - name: Upload backend test results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: windows-backend-tests
+          path: |
+            shared/build/test-results/desktopTest
+            desktopApp/build/test-results/jvmTest
+          if-no-files-found: warn
+          retention-days: 7

@@ -13,6 +13,7 @@ from ci_paths import changed_paths, classify, metadata_only
 CHECKS = {
     "android": ("ci.yml", "Android / APK"),
     "desktop": ("ci.yml", "Desktop / Linux x64"),
+    "windows": ("verify-windows.yml", "Windows backend tests"),
     "ios": ("ci.yml", "iOS / Validate iOS"),
     "repository": ("ci.yml", "Select checks and repository checks"),
 }
@@ -73,6 +74,10 @@ def verify_run(repository, sha, workflow, job_name, get=api, required=True):
         raise ValueError(f"{workflow}: required job {job_name!r} did not succeed: {run['html_url']}")
     if workflow == "ci.yml" and job_name == "Android / APK" and not any(step["name"] == "Test Android string generation" and step["conclusion"] == "success" for step in matches[0].get("steps", [])):
         raise ValueError(f"{workflow}: this run lacks Android verification. Dispatch ci.yml to run the checks.")
+    if workflow == "verify-windows.yml":
+        completed = {step["name"] for step in matches[0].get("steps", []) if step["conclusion"] == "success"}
+        if not {"Test Windows backend", "Verify Windows credential test ran"} <= completed:
+            raise ValueError(f"{workflow}: this run lacks Windows backend verification. Dispatch verify-windows.yml to run the checks.")
     check_id = matches[0]["check_run_url"].rsplit("/", 1)[1]
     check = get(f"repos/{repository}/check-runs/{check_id}")[0]
     if check["head_sha"] != sha or check["app"]["slug"] != "github-actions" or check["status"] != "completed" or check["conclusion"] != "success":
@@ -85,6 +90,8 @@ def main():
     source = source_commit(head)
     parent = git("rev-parse", f"{source}^1")
     needed = classify(changed_paths(parent, source))
+    # Every stable release ships Windows; Linux checks cannot cover its native integration.
+    needed["windows"] = True
     repository = os.environ["GITHUB_REPOSITORY"]
     # A manual retry can verify the release revision itself. Otherwise use its source commit.
     errors = []

@@ -14,8 +14,8 @@ Release callers pass `run-verification: false` only after the gate passes. `-Pme
 
 | Work skipped in release packaging | Where it runs |
 | --- | --- |
-| Desktop JVM tests and Windows login-completion tests | Linux desktop verification and manual Windows packages |
-| Packaged launch smoke tests | Manual Linux, Windows and macOS packages |
+| Desktop JVM tests and Windows login-completion tests | Linux desktop verification, Windows backend verification and manual Windows packages |
+| Linux/macOS packaged launch smoke tests | Manual Linux and macOS packages. Windows always checks the final ZIP, including releases. |
 | iOS simulator backend tests | iOS verification and manual IPA builds |
 | Windows manager tests and payload installation | `build-desktop.yml` with `windows-manager=true` |
 | Shared JAR integrity checks | Linux verification; manual packaging also checks final distributables |
