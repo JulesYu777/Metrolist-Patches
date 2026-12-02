@@ -1,0 +1,94 @@
+name: Windows Native Diagnostics
+
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/diagnose-windows-native.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-native-diagnostics-${{ github.ref }}
+  cancel-in-progress: true
+
+# Diagnostic results do not replace Windows Verification or authorize packaging.
+jobs:
+  diagnose:
+    name: Windows native diagnostics (${{ matrix.id }})
+    runs-on: windows-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - id: video-hardware
+            test_filter: com.metrolist.shared.playback.VideoDecoderConfigurationTest.regularVideoOpensWithAutomaticHardwareAndOptimalThreadSettings
+          - id: video-software
+            test_filter: com.metrolist.shared.playback.VideoDecoderConfigurationTest.loopingVideoOpensSoftwareDecoderWithOneThread
+          - id: credentials
+            test_filter: com.metrolist.shared.settings.CredentialPersistenceTest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Prepare CI Gradle
+        uses: ./.github/actions/prepare-ci-gradle
+        with:
+          cache-scope: windows-native-diagnostics-${{ matrix.id }}
+          cache-read-only: 'true'
+          persist-configuration-cache: 'false'
+
+      - name: Run isolated Windows test
+        shell: pwsh
+        env:
+          JAVA_TOOL_OPTIONS: -Djava.awt.headless=true
+          TEST_FILTER: ${{ matrix.test_filter }}
+        run: |
+          $diagnosticDir = Join-Path $env:RUNNER_TEMP 'metrolist-native-diagnostics'
+          New-Item -ItemType Directory -Force -Path $diagnosticDir | Out-Null
+          $initScript = Join-Path $diagnosticDir 'test-events.gradle'
+          @'
+          allprojects {
+              tasks.withType(org.gradle.api.tasks.testing.Test).configureEach {
+                  if (path == ':shared:desktopTest') {
+                      testLogging {
+                          events 'started', 'passed', 'skipped', 'failed'
+                          exceptionFormat = 'full'
+                      }
+                      beforeTest { descriptor ->
+                          logger.lifecycle("DEBUG-heap START ${descriptor.className}.${descriptor.name}")
+                      }
+                      afterTest { descriptor, result ->
+                          logger.lifecycle("DEBUG-heap END ${descriptor.className}.${descriptor.name}: ${result.resultType}")
+                      }
+                  }
+              }
+          }
+          '@ | Set-Content -LiteralPath $initScript -Encoding utf8
+          $logPath = Join-Path $diagnosticDir 'test.log'
+          ./gradlew.bat :shared:desktopTest --tests "$env:TEST_FILTER" --no-daemon --no-configuration-cache --console=plain '-Pmetrolist.sourceRevision=' --init-script "$initScript" 2>&1 | Tee-Object -FilePath $logPath
+          $testExitCode = $LASTEXITCODE
+          if ($testExitCode -ne 0) { throw "Windows diagnostic tests failed with exit code $testExitCode" }
+
+      - name: Verify Windows credential test ran
+        if: matrix.id == 'credentials'
+        shell: pwsh
+        run: |
+          python scripts/verify_windows_test_results.py shared/build/test-results/desktopTest
+          if ($LASTEXITCODE -ne 0) { throw "Windows credential verification is incomplete" }
+
+      - name: Upload isolated test results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: windows-native-diagnostics-${{ matrix.id }}
+          path: |
+            shared/build/test-results/desktopTest/*.xml
+            ${{ runner.temp }}/metrolist-native-diagnostics/test.log
+          if-no-files-found: warn
+          retention-days: 7
