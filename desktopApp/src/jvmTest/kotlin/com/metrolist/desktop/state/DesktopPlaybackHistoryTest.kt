@@ -176,7 +176,11 @@ class DesktopPlaybackHistoryTest {
                     completed.receive()
                     assertTrue(parent.isActive)
                     assertTrue(collector.isActive)
-                    assertEquals(listOf(failure), reports)
+                    val reported = reports.single()
+                    assertEquals(failure::class, reported::class)
+                    assertEquals(failure.message, reported.message)
+                    // Coroutine stack-trace recovery may copy the exception at a dispatcher boundary.
+                    assertTrue(generateSequence<Throwable>(reported) { it.cause }.any { it === failure })
                     assertEquals(later.id, history.currentSongId)
                     now = 80_000L
                     transitions.send(null)

@@ -30,14 +30,17 @@ F01 至 F05 的代码与回归测试已集成。静态审查不等于编译或�
 | POSIX shell 测试 | 明确使用 Git Bash 后，另 5 项检查通过；测试源码与断言未修改。系统的 WSL bash 启动器不能作为本机可用的 Bash。 |
 | 非官方仓库任务隔离回归 | 29 项 Python 检查通过；与前一组存在重叠，不累计为新的总覆盖数。 |
 | 静态检查 | 修改的 Python 文件语法、文档本地链接和 `git diff --check` 通过。 |
-| 实际 Gradle / Kotlin 测试 | 尚未运行；运行时补丁集成后需执行。 |
+| 实际 Gradle / Kotlin 测试 | 已在 Windows Actions 编译并执行；第三次运行存在失败，尚未通过完整验证，见下方记录。 |
 | GitHub Actions Windows 首次运行 | [46889544763](https://github.com/JulesYu777/Metrolist-Patches/actions/runs/46889544763)，提交 `30105e2a`：失败于 PowerShell 拆分未引用的 `-Pmetrolist.sourceRevision=` 参数，未进入 Kotlin 编译与测试。已加引号并补充回归检查，需重新运行。 |
 | GitHub Actions Windows 第二次运行 | [46890512533](https://github.com/JulesYu777/Metrolist-Patches/actions/runs/46890512533)，提交 `e1ab95ed`：应用代码编译完成；两处统计测试的尾随 lambda 误绑定到新增错误报告参数，导致测试编译失败。已改用原 `record` 参数的明确命名调用，保留断言；待再次运行。 |
+| GitHub Actions Windows 第三次运行 | [46893014146](https://github.com/JulesYu777/Metrolist-Patches/actions/runs/46893014146)，提交 `52c9a943`：桌面模块报告 483 项（470 通过、8 失败、5 跳过），共享模块报告 1878 项（1846 通过、25 失败、7 跳过）。共享测试进程随后以 `0xC0000374` 退出，未执行完全部测试；DPAPI 目标用例未出现在报告中。 |
 | Windows GUI、最终制品和真实播放 | 尚未验证。Python smoke 单测没有启动 Metrolist。 |
 
 此前完整 Python 脚本在 Windows 存在 POSIX shell、权限和路径假设导致的失败；上述针对性通过结果不包含这些失败项。本机未执行 `actionlint`。后续填写验证结果时，应保留实际命令、对应提交与成功、失败或跳过的状态。
 
 ## 尚未解决的观察
+
+第三次 Windows 验证揭示的问题正在修复：28 项音频测试在异步释放完成前删除仍打开的文件；Windows 崩溃标记文件替换失败；SQLite 测试将连接参数混入文件路径；Cast 容量测试未同步服务端接收连接。新增历史隔离测试的异常对象身份断言也不适用于协程堆栈恢复产生的异常副本，已改为检查数量、类型、消息和原始原因链，保留父协程与后续记录的断言。原生堆错误的具体原因尚未证实，不能把它仅归因于文件清理。
 
 曾出现的窗口恢复未响应仍缺少可证实的根因，本补丁状态不能作为该问题已解决的依据。网络断路、代理线路或上游服务中断本身也不能由这些代码改动保证消失；补丁目标是改善识别、恢复和用户操作的一致性。
 
