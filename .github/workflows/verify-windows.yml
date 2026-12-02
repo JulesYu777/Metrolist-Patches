@@ -39,7 +39,7 @@ jobs:
         env:
           JAVA_TOOL_OPTIONS: -Djava.awt.headless=true
         run: |
-          ./gradlew.bat :shared:desktopTest :desktopApp:jvmTest --no-daemon --no-configuration-cache -Pmetrolist.sourceRevision=
+          ./gradlew.bat :shared:desktopTest :desktopApp:jvmTest --no-daemon --no-configuration-cache '-Pmetrolist.sourceRevision='
           if ($LASTEXITCODE -ne 0) { throw "Windows backend tests failed" }
 
       - name: Verify Windows credential test ran

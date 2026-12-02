@@ -46,6 +46,7 @@ class WindowsVerificationTest(unittest.TestCase):
         self.assertNotIn("blacksmith", workflow)
         for task in (":shared:desktopTest", ":desktopApp:jvmTest"):
             self.assertIn(task, workflow)
+        self.assertIn("'-Pmetrolist.sourceRevision='", workflow)
         self.assertIn("python scripts/verify_windows_test_results.py shared/build/test-results/desktopTest", workflow)
         self.assertIn("persist-configuration-cache: 'false'", workflow)
 

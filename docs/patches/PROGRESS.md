@@ -31,7 +31,7 @@ F01 至 F05 的代码与回归测试已集成。静态审查不等于编译或�
 | 非官方仓库任务隔离回归 | 29 项 Python 检查通过；与前一组存在重叠，不累计为新的总覆盖数。 |
 | 静态检查 | 修改的 Python 文件语法、文档本地链接和 `git diff --check` 通过。 |
 | 实际 Gradle / Kotlin 测试 | 尚未运行；运行时补丁集成后需执行。 |
-| GitHub Actions Windows 运行 | 尚未确认远程结果。工作流定义已添加，不代表执行成功。 |
+| GitHub Actions Windows 首次运行 | [46889544763](https://github.com/JulesYu777/Metrolist-Patches/actions/runs/46889544763)，提交 `30105e2a`：失败于 PowerShell 拆分未引用的 `-Pmetrolist.sourceRevision=` 参数，未进入 Kotlin 编译与测试。已加引号并补充回归检查，需重新运行。 |
 | Windows GUI、最终制品和真实播放 | 尚未验证。Python smoke 单测没有启动 Metrolist。 |
 
 此前完整 Python 脚本在 Windows 存在 POSIX shell、权限和路径假设导致的失败；上述针对性通过结果不包含这些失败项。本机未执行 `actionlint`。后续填写验证结果时，应保留实际命令、对应提交与成功、失败或跳过的状态。
