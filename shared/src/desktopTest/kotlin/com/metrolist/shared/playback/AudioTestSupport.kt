@@ -18,6 +18,7 @@ internal fun testAudioRenderer(
 internal class TestPlaybackLine(
     @Volatile
     var automatic: Boolean = false,
+    private val onClose: () -> Unit = {},
 ) {
     private var format = AudioFormat(8_000f, 16, 1, true, false)
     private var capacity = 0
@@ -47,6 +48,7 @@ internal class TestPlaybackLine(
 
     val line =
         Proxy.newProxyInstance(SourceDataLine::class.java.classLoader, arrayOf(SourceDataLine::class.java)) { _, method, args ->
+            if (method.name == "close") onClose()
             synchronized(lock) {
                 if (automatic && active) playedFrames = writtenFrames
                 when (method.name) {

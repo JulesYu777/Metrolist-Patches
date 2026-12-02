@@ -995,7 +995,10 @@ class DesktopCastPlaybackTest {
             preparationFailures.close()
             scope.cancel()
             manager.release()
-            player.release()
+            withTimeout(5_000) {
+                player.releaseAndAwait()
+                scope.coroutineContext[Job]?.join()
+            }
             receiver.close()
             localFile?.let(Files::deleteIfExists)
         }

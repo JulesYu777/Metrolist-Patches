@@ -7,6 +7,12 @@ import com.metrolist.shared.playback.TestPlaybackLine
 import com.metrolist.shared.playback.testAudioRenderer
 import com.metrolist.shared.settings.Settings
 import com.russhwolf.settings.MapSettings
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.ByteArrayInputStream
 import java.io.InputStream
 import java.io.InterruptedIOException
@@ -19,6 +25,7 @@ import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 import javax.sound.sampled.LineUnavailableException
 import kotlin.concurrent.thread
 import kotlin.test.AfterTest
@@ -26,11 +33,182 @@ import kotlin.test.BeforeTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertIs
 import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
 class AudioPlayerTest {
+    private fun closePlayer(player: AudioPlayer) =
+        runBlocking {
+            withTimeout(5_000) { player.close().await() }
+        }
+
+    @Test
+    fun closeReturnsWhileTheOutputDeviceIsStillOpening() =
+        runBlocking {
+            val file = Files.createTempFile("metrolist-opening-output-close", ".wav")
+            val opening = CountDownLatch(1)
+            val finishOpening = CountDownLatch(1)
+            val player =
+                AudioPlayer(rendererFactory = { rate, channels ->
+                    opening.countDown()
+                    check(finishOpening.await(5, TimeUnit.SECONDS))
+                    testAudioRenderer(rate, channels)
+                })
+            try {
+                Files.write(file, silentWav(sampleRate = 8_000, samples = 40_000))
+                assertTrue(player.prepareFile(file.toString(), startPaused = false))
+                val playback = async(Dispatchers.IO) { player.play() }
+                assertTrue(opening.await(5, TimeUnit.SECONDS))
+                val closing = player.closeAsync()
+                assertFalse(closing.isCompleted, "The output device is still being constructed")
+                finishOpening.countDown()
+                withTimeout(5_000) {
+                    playback.await()
+                    closing.await()
+                }
+                assertFalse(player.isPrepared)
+                assertFalse(player.workersActive)
+                Files.delete(file)
+            } finally {
+                finishOpening.countDown()
+                closePlayer(player)
+                Files.deleteIfExists(file)
+            }
+        }
+
+    @Test
+    fun preparingFromAnAudioWorkerFailsClearlyInsteadOfWaitingForItself() {
+        val file = Files.createTempFile("metrolist-worker-reuse", ".wav")
+        val callbackEntered = CountDownLatch(1)
+        val attemptPreparation = CountDownLatch(1)
+        val completed = CountDownLatch(1)
+        val failure = AtomicReference<Throwable?>()
+        val player =
+            AudioPlayer(
+                onPlaybackCompleted = { player ->
+                    callbackEntered.countDown()
+                    var released = false
+                    while (!released) {
+                        try {
+                            released = attemptPreparation.await(5, TimeUnit.SECONDS)
+                            check(released)
+                        } catch (_: InterruptedException) {
+                            // Closing interrupts the callback's render thread before deferred cleanup joins it.
+                        }
+                    }
+                    failure.set(runCatching { player.prepareFile(file.toString()) }.exceptionOrNull())
+                    completed.countDown()
+                },
+                rendererFactory = { rate, channels -> AudioRenderer(rate, channels, TestPlaybackLine(automatic = true).line) },
+            )
+        try {
+            Files.write(file, silentWav(sampleRate = 8_000, samples = 400))
+            assertTrue(player.loadFile(file.toString()))
+            assertTrue(callbackEntered.await(5, TimeUnit.SECONDS))
+            val closing = player.close()
+            assertFalse(closing.isCompleted)
+            attemptPreparation.countDown()
+            assertTrue(completed.await(5, TimeUnit.SECONDS), "Callback preparation waited for its own render thread")
+            assertEquals(
+                "Audio preparation must be dispatched off the audio worker threads",
+                assertIs<IllegalStateException>(failure.get()).message,
+            )
+        } finally {
+            attemptPreparation.countDown()
+            closePlayer(player)
+            Files.deleteIfExists(file)
+        }
+    }
+
+    @Test
+    fun closeCompletionWaitsForUnpublishedPreparationToReleaseItsDecoder() =
+        runBlocking {
+            val file = Files.createTempFile("metrolist-preparing-close", ".wav")
+            val preparing = CountDownLatch(1)
+            val finishPreparing = CountDownLatch(1)
+            val player =
+                AudioPlayer(rendererFactory = { rate, channels ->
+                    preparing.countDown()
+                    check(finishPreparing.await(5, TimeUnit.SECONDS))
+                    testAudioRenderer(rate, channels)
+                })
+            try {
+                Files.write(file, silentWav(sampleRate = 8_000, samples = 40_000))
+                val preparation = async(Dispatchers.IO) { player.prepareFile(file.toString()) }
+                assertTrue(preparing.await(5, TimeUnit.SECONDS))
+                val closing = player.closeAsync()
+                assertFalse(closing.isCompleted, "The unpublished decoder still owns the file")
+                assertSame(closing, player.closeAsync())
+                finishPreparing.countDown()
+                withTimeout(5_000) {
+                    closing.await()
+                    assertFalse(preparation.await())
+                }
+                assertFalse(player.isPrepared)
+                Files.delete(file)
+            } finally {
+                finishPreparing.countDown()
+                closePlayer(player)
+                Files.deleteIfExists(file)
+            }
+        }
+
+    @Test
+    fun reuseWaitsForThePreviousCloseAndHonorsAnotherCloseWhileWaiting() =
+        runBlocking {
+            for (cancelReplacement in listOf(false, true)) {
+                val file = Files.createTempFile("metrolist-close-reuse", ".wav")
+                val closing = CountDownLatch(1)
+                val finishClosing = CountDownLatch(1)
+                val firstOutput =
+                    TestPlaybackLine(onClose = {
+                        closing.countDown()
+                        check(finishClosing.await(5, TimeUnit.SECONDS))
+                    })
+                val nextOutput = TestPlaybackLine()
+                var created = 0
+                val player =
+                    AudioPlayer(rendererFactory = { rate, channels ->
+                        AudioRenderer(rate, channels, if (++created == 1) firstOutput.line else nextOutput.line)
+                    })
+                try {
+                    Files.write(file, silentWav(sampleRate = 8_000, samples = 40_000))
+                    assertTrue(player.prepareFile(file.toString()))
+                    val retirement = player.closeAsync()
+                    assertTrue(closing.await(5, TimeUnit.SECONDS))
+                    player.resume()
+                    assertFalse(player.wantsPlayback, "A retired renderer must not restart while native cleanup is running")
+                    val replacementStarted = CompletableDeferred<Unit>()
+                    val replacement =
+                        async(Dispatchers.IO) {
+                            replacementStarted.complete(Unit)
+                            player.prepareFile(file.toString())
+                        }
+                    replacementStarted.await()
+                    assertNull(withTimeoutOrNull(100) { replacement.await() }, "Reuse must wait for native cleanup")
+                    if (cancelReplacement) player.closeAsync()
+                    finishClosing.countDown()
+                    withTimeout(5_000) {
+                        retirement.await()
+                        assertEquals(!cancelReplacement, replacement.await())
+                    }
+                    assertEquals(!cancelReplacement, player.isPrepared)
+                    if (!cancelReplacement) {
+                        player.resume()
+                        nextOutput.awaitBuffered()
+                        assertTrue(player.isPlaying())
+                    }
+                } finally {
+                    finishClosing.countDown()
+                    closePlayer(player)
+                    Files.deleteIfExists(file)
+                }
+            }
+        }
+
     @BeforeTest
     fun setUp() {
         Settings.replaceSharedForTest(Settings(MapSettings()))
@@ -137,7 +315,7 @@ class AudioPlayerTest {
             assertFalse(player.isPlaying())
             assertTrue(line.line.available() < line.line.bufferSize)
         } finally {
-            player.close()
+            closePlayer(player)
             Files.deleteIfExists(file)
         }
     }
@@ -161,7 +339,7 @@ class AudioPlayerTest {
             player.closeAsync()
             assertFalse(renderer.isPlaying(), "Retired audio must stop before a replacement becomes audible")
         } finally {
-            player.close()
+            closePlayer(player)
             Files.deleteIfExists(file)
         }
     }
@@ -197,7 +375,7 @@ class AudioPlayerTest {
             player.reportPlaybackStall(PlaybackProgressTimeoutException())
             assertEquals(1, failures.get())
         } finally {
-            player.close()
+            closePlayer(player)
             Files.deleteIfExists(file)
         }
     }
@@ -220,7 +398,7 @@ class AudioPlayerTest {
                 assertFalse(player.workersActive)
             }
         } finally {
-            player.close()
+            closePlayer(player)
             loadingException.set(null, previous)
         }
     }
@@ -249,7 +427,7 @@ class AudioPlayerTest {
             line.automatic = true
             assertTrue(completed.await(5, TimeUnit.SECONDS), "Seeked playback did not complete")
         } finally {
-            player.close()
+            closePlayer(player)
             Files.deleteIfExists(file)
         }
     }
@@ -273,7 +451,7 @@ class AudioPlayerTest {
             line.automatic = true
             assertTrue(completed.await(5, TimeUnit.SECONDS), "Playback did not complete")
         } finally {
-            player.close()
+            closePlayer(player)
             Files.deleteIfExists(file)
         }
     }
@@ -311,7 +489,7 @@ class AudioPlayerTest {
             line.automatic = true
             assertEquals(2_000L, completions.poll(5, TimeUnit.SECONDS))
         } finally {
-            player.close()
+            closePlayer(player)
             Files.deleteIfExists(file)
         }
     }
@@ -342,7 +520,7 @@ class AudioPlayerTest {
                 line.automatic = true
             }
         } finally {
-            player.close()
+            closePlayer(player)
             Files.deleteIfExists(file)
         }
     }
@@ -362,7 +540,7 @@ class AudioPlayerTest {
             assertTrue(player.prebuffer())
             assertEquals(0L, player.getCurrentPosition())
 
-            player.close()
+            closePlayer(player)
             assertFalse(player.isPrepared)
         } finally {
             Files.deleteIfExists(file)
@@ -386,7 +564,7 @@ class AudioPlayerTest {
                 assertSame(failure, player.prepareFailure)
                 assertFalse(player.workersActive)
             } finally {
-                player.close()
+                closePlayer(player)
             }
         }
     }
@@ -408,7 +586,7 @@ class AudioPlayerTest {
             assertFalse(player.wantsPlayback)
             assertFalse(player.needsProgressSampling)
         } finally {
-            player.close()
+            closePlayer(player)
             Files.deleteIfExists(file)
         }
     }
@@ -435,7 +613,7 @@ class AudioPlayerTest {
             assertTrue(player.wantsPlayback)
             assertEquals(0.72f, player.getVolume(), 0f)
         } finally {
-            player.close()
+            closePlayer(player)
             Files.deleteIfExists(file)
         }
     }
@@ -463,7 +641,7 @@ class AudioPlayerTest {
             assertFalse(player.isPlaying())
             assertFalse(player.workersActive)
         } finally {
-            player.close()
+            closePlayer(player)
             Files.deleteIfExists(file)
         }
     }
@@ -503,7 +681,7 @@ class AudioPlayerTest {
             player.pause()
             assertEquals(player.getCurrentPosition(), input.playbackPositionMs)
         } finally {
-            player.close()
+            closePlayer(player)
         }
     }
 
@@ -516,7 +694,7 @@ class AudioPlayerTest {
             assertTrue(player.getDuration() > 0)
             assertEquals(0L, player.getBufferedPositionMs())
         } finally {
-            player.close()
+            closePlayer(player)
         }
     }
 
@@ -535,7 +713,7 @@ class AudioPlayerTest {
             assertEquals(500L, player.getCurrentPosition())
         } finally {
             input.allowSeek.countDown()
-            player.close()
+            closePlayer(player)
         }
     }
 

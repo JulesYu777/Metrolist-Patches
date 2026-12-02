@@ -46,6 +46,92 @@ import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
 class MusicPlayerRestoreTest {
+    private fun releasePlayer(player: MusicPlayer) =
+        runBlocking {
+            withTimeout(5_000) { player.releaseAndAwait() }
+        }
+
+    @Test
+    fun releasePreventsAnAlreadyRegisteredCandidateFromStartingPreparationLater() =
+        runBlocking {
+            val preparingResource = CountDownLatch(1)
+            val finishResource = CountDownLatch(1)
+            val requests = AtomicInteger()
+            val renderers = AtomicInteger()
+            val client =
+                OkHttpClient
+                    .Builder()
+                    .addInterceptor {
+                        requests.incrementAndGet()
+                        error("Retired playback must not open its media URL")
+                    }.build()
+            val player =
+                MusicPlayer(
+                    playbackCacheCapture = {
+                        preparingResource.countDown()
+                        check(finishResource.await(5, TimeUnit.SECONDS))
+                        null
+                    },
+                    mediaHttpClient = client,
+                    rendererFactory = { rate, channels ->
+                        renderers.incrementAndGet()
+                        testAudioRenderer(rate, channels)
+                    },
+                )
+            try {
+                val song = SongItem("candidate", "Candidate", null, emptyList(), null)
+                val resource = resource(song.id, "https://media.example.test/audio.wav").copy(contentLengthBytes = 80_044L)
+                val preparation = async(Dispatchers.IO) { player.playRecovered(song, resource, positionMs = 0L, resumePlayback = true) }
+                assertTrue(preparingResource.await(5, TimeUnit.SECONDS))
+                withTimeout(5_000) { player.releaseAndAwait() }
+                finishResource.countDown()
+                assertFalse(withTimeout(5_000) { preparation.await() })
+                assertEquals(0, requests.get())
+                assertEquals(0, renderers.get())
+                assertFalse(player.playbackReady)
+            } finally {
+                finishResource.countDown()
+                releasePlayer(player)
+                client.connectionPool.evictAll()
+                client.dispatcher.executorService.shutdownNow()
+            }
+        }
+
+    @Test
+    fun releaseWaitsForPreviouslyRetiredPlayersBeforeReleasingTheirFiles() =
+        runBlocking {
+            val file = Files.createTempFile("metrolist-retired-close", ".wav")
+            val closing = CountDownLatch(1)
+            val finishClosing = CountDownLatch(1)
+            val retiredOutput =
+                TestPlaybackLine(onClose = {
+                    closing.countDown()
+                    check(finishClosing.await(5, TimeUnit.SECONDS))
+                })
+            var created = 0
+            val player =
+                MusicPlayer(rendererFactory = { rate, channels ->
+                    if (++created == 1) AudioRenderer(rate, channels, retiredOutput.line) else testAudioRenderer(rate, channels)
+                })
+            try {
+                Files.write(file, silentWav(samples = 8_000 * 10))
+                val first = SongItem("first", "First", null, emptyList(), null)
+                val second = first.copy(id = "second")
+                assertTrue(player.playPaused(first, resource(first.id, file.toString())))
+                assertTrue(player.playPaused(second, resource(second.id, file.toString())))
+                assertTrue(closing.await(5, TimeUnit.SECONDS))
+                val release = async(Dispatchers.IO) { player.releaseAndAwait() }
+                assertNull(withTimeoutOrNull(100) { release.await() }, "The replaced player still owns its decoder")
+                finishClosing.countDown()
+                withTimeout(5_000) { release.await() }
+                Files.delete(file)
+            } finally {
+                finishClosing.countDown()
+                releasePlayer(player)
+                Files.deleteIfExists(file)
+            }
+        }
+
     @Test
     fun sabrProducerFailureRequestsRecoveryWhileTheRendererKeepsPlaying() =
         runBlocking {
@@ -87,7 +173,7 @@ class MusicPlayerRestoreTest {
                 assertTrue(audio.getBufferedPositionMs() > audio.getCurrentPosition())
                 assertNull(withTimeoutOrNull(500) { failures.receive() })
             } finally {
-                player.release()
+                releasePlayer(player)
                 observer.cancel()
                 failures.close()
                 Files.deleteIfExists(file)
@@ -128,7 +214,7 @@ class MusicPlayerRestoreTest {
                 assertEquals(instanceId, withTimeout(5_000L) { completions.receive() })
             } finally {
                 observer.cancel()
-                player.release()
+                releasePlayer(player)
                 Files.deleteIfExists(file)
             }
         }
@@ -152,7 +238,7 @@ class MusicPlayerRestoreTest {
             assertEquals(first, player.currentSong.value)
             assertTrue(player.wantsPlayback)
         } finally {
-            player.release()
+            releasePlayer(player)
             Files.deleteIfExists(file)
         }
     }
@@ -201,7 +287,7 @@ class MusicPlayerRestoreTest {
                 assertFalse(player.wantsPlayback)
             } finally {
                 finishPreparing.countDown()
-                player.release()
+                releasePlayer(player)
                 Files.deleteIfExists(file)
             }
         }
@@ -228,7 +314,7 @@ class MusicPlayerRestoreTest {
                     } finally {
                         load.cancel()
                         load.join()
-                        player.release()
+                        releasePlayer(player)
                     }
                 }
             } finally {
@@ -269,7 +355,7 @@ class MusicPlayerRestoreTest {
                         proceed.countDown()
                         load.cancel()
                         load.join()
-                        player.release()
+                        releasePlayer(player)
                     }
                 }
             } finally {
@@ -293,7 +379,7 @@ class MusicPlayerRestoreTest {
                 assertEquals(playing, player.wantsPlayback)
             }
         } finally {
-            player.release()
+            releasePlayer(player)
             Files.deleteIfExists(file)
         }
     }
@@ -320,7 +406,7 @@ class MusicPlayerRestoreTest {
                     assertEquals(playing, player.wantsPlayback)
                     if (playing) output.awaitBuffered() else assertFalse(output.line.isRunning)
                 } finally {
-                    player.release()
+                    releasePlayer(player)
                 }
             }
         } finally {
@@ -358,7 +444,7 @@ class MusicPlayerRestoreTest {
             assertTrue(player.wantsPlayback)
             output.awaitBuffered()
         } finally {
-            player.release()
+            releasePlayer(player)
             Files.deleteIfExists(file)
         }
     }
@@ -401,7 +487,7 @@ class MusicPlayerRestoreTest {
             } finally {
                 observer.cancel()
                 failures.close()
-                player.release()
+                releasePlayer(player)
                 Files.deleteIfExists(file)
             }
         }
@@ -440,7 +526,7 @@ class MusicPlayerRestoreTest {
             } finally {
                 observer.cancel()
                 failures.close()
-                player.release()
+                releasePlayer(player)
                 Files.deleteIfExists(file)
             }
         }
@@ -489,7 +575,7 @@ class MusicPlayerRestoreTest {
                             assertNull(player.loadFailure.value)
                         } finally {
                             observer.cancel()
-                            player.release()
+                            releasePlayer(player)
                         }
                     }
                 }
@@ -520,7 +606,7 @@ class MusicPlayerRestoreTest {
                 assertTrue(player.swapToNext(token, next), "Rejected preparations must not replace the current preload")
                 assertFalse(player.wantsPlayback)
             } finally {
-                player.release()
+                releasePlayer(player)
                 Files.deleteIfExists(file)
             }
         }
@@ -541,7 +627,7 @@ class MusicPlayerRestoreTest {
             assertTrue(player.playbackStateChanges.value > beforeRelease)
             assertFalse(player.wantsPlayback)
         } finally {
-            player.release()
+            releasePlayer(player)
             Files.deleteIfExists(file)
         }
     }
@@ -598,7 +684,7 @@ class MusicPlayerRestoreTest {
                 )
                 assertFalse(player.wantsPlayback)
             } finally {
-                player.release()
+                releasePlayer(player)
                 Files.deleteIfExists(file)
             }
         }
@@ -635,7 +721,7 @@ class MusicPlayerRestoreTest {
                     assertTrue(player.playPending(song, file.toString(), retry, startPaused = true))
                     assertTrue(player.playbackReady)
                 } finally {
-                    player.release()
+                    releasePlayer(player)
                 }
             }
         } finally {
@@ -682,7 +768,7 @@ class MusicPlayerRestoreTest {
                     assertFalse(player.wantsPlayback)
                     assertNull(player.loadFailure.value)
                 } finally {
-                    player.release()
+                    releasePlayer(player)
                 }
             }
         } finally {
@@ -700,7 +786,7 @@ class MusicPlayerRestoreTest {
 
                 assertEquals(0.7f, player.volume.value)
             } finally {
-                player.release()
+                releasePlayer(player)
             }
         }
 
@@ -718,7 +804,7 @@ class MusicPlayerRestoreTest {
             player.setAudioOutputEnabled(true)
             assertEquals(0.45f, player.volume.value)
         } finally {
-            player.release()
+            releasePlayer(player)
         }
     }
 
@@ -740,7 +826,7 @@ class MusicPlayerRestoreTest {
                 assertSame(songs[1], player.currentSong.value)
                 assertNull(player.currentPlaybackResource.value)
             } finally {
-                player.release()
+                releasePlayer(player)
             }
         }
 
@@ -759,7 +845,7 @@ class MusicPlayerRestoreTest {
                 assertNull(player.currentPlaybackResource.value)
                 assertEquals(0L, player.currentPlaybackInstanceId)
             } finally {
-                player.release()
+                releasePlayer(player)
             }
         }
 
@@ -782,7 +868,7 @@ class MusicPlayerRestoreTest {
                 assertNull(player.currentSong.value)
                 assertNull(player.currentPlaybackResource.value)
             } finally {
-                player.release()
+                releasePlayer(player)
                 Files.deleteIfExists(file)
             }
         }
@@ -803,7 +889,7 @@ class MusicPlayerRestoreTest {
 
                 assertEquals(QueuePlaybackRequest(2L, songs[1]), player.queuePlaybackRequests.first())
             } finally {
-                player.release()
+                releasePlayer(player)
             }
         }
 
@@ -824,7 +910,7 @@ class MusicPlayerRestoreTest {
                 assertEquals(1L, player.latestQueuePlaybackRequestId)
                 assertEquals(QueuePlaybackRequest(1L, songs[1]), player.queuePlaybackRequests.first())
             } finally {
-                player.release()
+                releasePlayer(player)
             }
         }
 
@@ -849,7 +935,7 @@ class MusicPlayerRestoreTest {
             assertEquals(songs[1].id, player.currentSong.value?.id)
             assertEquals(0, player.currentMediaItemIndex.value)
         } finally {
-            player.release()
+            releasePlayer(player)
             Files.deleteIfExists(file)
         }
     }
@@ -874,7 +960,7 @@ class MusicPlayerRestoreTest {
                         .duration,
                 )
             } finally {
-                player.release()
+                releasePlayer(player)
                 Files.deleteIfExists(file)
             }
         }
@@ -896,7 +982,7 @@ class MusicPlayerRestoreTest {
             assertEquals(0L, player.currentPlaybackInstanceId)
             assertFalse(player.isPlaying.value)
         } finally {
-            player.release()
+            releasePlayer(player)
             Files.deleteIfExists(file)
         }
     }
@@ -913,7 +999,7 @@ class MusicPlayerRestoreTest {
         assertFalse(player.playPending(first, "missing-file", staleTransitionId))
         assertSame(second, player.currentSong.value)
         assertEquals(0L, player.currentPlaybackInstanceId)
-        player.release()
+        releasePlayer(player)
     }
 
     @Test
@@ -936,7 +1022,7 @@ class MusicPlayerRestoreTest {
         assertNotNull(player.currentSong.value)
         assertNotNull(player.loadFailure.value)
 
-        player.release()
+        releasePlayer(player)
     }
 
     @Test
@@ -955,7 +1041,7 @@ class MusicPlayerRestoreTest {
             assertSame(original, player.currentPlaybackResource.value)
             assertEquals(song.id, player.currentSong.value?.id)
         } finally {
-            player.release()
+            releasePlayer(player)
             Files.deleteIfExists(file)
         }
     }
@@ -994,7 +1080,7 @@ class MusicPlayerRestoreTest {
             assertEquals(250L, player.currentPosition.value)
             assertFalse(player.wantsPlayback)
         } finally {
-            player.release()
+            releasePlayer(player)
             Files.deleteIfExists(file)
         }
     }
@@ -1072,7 +1158,7 @@ class MusicPlayerRestoreTest {
                     assertTrue(player.wantsPlayback)
                     assertNull(player.loadFailure.value)
                 } finally {
-                    player.release()
+                    releasePlayer(player)
                     client.connectionPool.evictAll()
                     client.dispatcher.executorService.shutdownNow()
                 }
@@ -1121,7 +1207,7 @@ class MusicPlayerRestoreTest {
             assertTrue(output.line.isRunning)
             assertTrue(player.wantsPlayback)
         } finally {
-            player.release()
+            releasePlayer(player)
             Files.deleteIfExists(file)
         }
     }
@@ -1161,7 +1247,7 @@ class MusicPlayerRestoreTest {
             assertTrue(output.line.isRunning)
             assertTrue(player.wantsPlayback)
         } finally {
-            player.release()
+            releasePlayer(player)
             Files.deleteIfExists(file)
             Files.deleteIfExists(empty)
         }
@@ -1197,7 +1283,7 @@ class MusicPlayerRestoreTest {
             assertEquals(fresh.profileId, player.currentPlaybackResource.value?.profileId)
             assertTrue(player.wantsPlayback)
         } finally {
-            player.release()
+            releasePlayer(player)
             Files.deleteIfExists(file)
         }
     }
@@ -1239,7 +1325,7 @@ class MusicPlayerRestoreTest {
             assertEquals(9_500L, player.currentPosition.value)
             assertTrue(player.wantsPlayback)
         } finally {
-            player.release()
+            releasePlayer(player)
             Files.deleteIfExists(file)
         }
     }
@@ -1271,7 +1357,7 @@ class MusicPlayerRestoreTest {
             assertEquals(250L, player.currentPosition.value)
             assertFalse(player.wantsPlayback)
         } finally {
-            player.release()
+            releasePlayer(player)
             Files.deleteIfExists(file)
         }
     }
@@ -1323,7 +1409,7 @@ class MusicPlayerRestoreTest {
             assertFalse(player.swapToNext(token, nextResource) { queue.getNext() })
             assertEquals(1, queue.currentIndex.value)
         } finally {
-            player.release()
+            releasePlayer(player)
             Files.deleteIfExists(currentFile)
             Files.deleteIfExists(nextFile)
         }
@@ -1425,7 +1511,7 @@ class MusicPlayerRestoreTest {
                 assertEquals(1.2589254f, pcmGain(boostedPlayer), 0.000001f)
                 assertEquals(0.4f, boostedPlayer.getVolume(), 0.000001f)
             } finally {
-                player.release()
+                releasePlayer(player)
                 Files.deleteIfExists(file)
             }
         }
@@ -1488,7 +1574,7 @@ class MusicPlayerRestoreTest {
             } finally {
                 observer.cancel()
                 finishClose.countDown()
-                player.release()
+                releasePlayer(player)
                 Files.deleteIfExists(file)
             }
         }

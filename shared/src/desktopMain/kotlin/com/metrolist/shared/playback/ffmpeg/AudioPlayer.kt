@@ -2,7 +2,12 @@ package com.metrolist.shared.playback.ffmpeg
 
 import com.metrolist.shared.playback.SeekableMediaSource
 import com.metrolist.shared.playback.instantSilenceSeekTarget
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.runBlocking
 import java.io.InputStream
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -33,12 +38,18 @@ class AudioPlayer(
     }
 
     private val preparationLock = Any()
+    private val loadingLock = Any()
     private var preparationGeneration = 0L
     private var preparingInputStream: InputStream? = null
+    private var preparationFinished = CountDownLatch(0)
+    private var closeRequests = 0L
+    private var closeCompletion = CompletableDeferred<Unit>()
+    private var disposed = false
 
     private var decodeThread: Thread? = null
     private var renderThread: Thread? = null
     private var seekThread: Thread? = null
+    private val workerThreads = ConcurrentHashMap.newKeySet<Thread>()
 
     @Suppress("PLATFORM_CLASS_MAPPED_TO_KOTLIN")
     private val seekLock = Object()
@@ -178,62 +189,79 @@ class AudioPlayer(
         inputStream: InputStream?,
         createDecoder: () -> AudioDecoder,
     ): Boolean {
-        close()
-        closeStarted.set(false)
-        frameQueue = LinkedBlockingQueue(15)
-        synchronized(ptsLock) {
-            anchorAudioPtsMs = null
-            anchorPlayedMs = 0L
+        check(Thread.currentThread() !in workerThreads) {
+            "Audio preparation must be dispatched off the audio worker threads"
         }
-        playbackFailed.set(false)
-        lastPrepareFailure = null
-        failureSource = null
-        val generation =
-            synchronized(preparationLock) {
-                preparingInputStream = inputStream
-                ++preparationGeneration
-            }
-        var preparedDecoder: AudioDecoder? = null
-        var preparedRenderer: AudioRenderer? = null
-        return try {
-            val d = createDecoder()
-            preparedDecoder = d
-            if (startPaused) {
-                preparedRenderer = createRenderer(d).also { it.pause() }
-            }
-            val committed =
+        synchronized(loadingLock) {
+            val expectedCloseRequests =
                 synchronized(preparationLock) {
-                    if (preparationGeneration != generation) {
-                        false
-                    } else {
+                    if (disposed) return false
+                    closeRequests
+                }
+            // A previous asynchronous retirement still owns its native resources and worker fields.
+            runBlocking { closeInternal(asynchronous = false, requested = false).await() }
+            val preparation = CountDownLatch(1)
+            val generation =
+                synchronized(preparationLock) {
+                    if (disposed || closeRequests != expectedCloseRequests) return false
+                    closeStarted.set(false)
+                    closeCompletion = CompletableDeferred()
+                    preparingInputStream = inputStream
+                    preparationFinished = preparation
+                    ++preparationGeneration
+                }
+            frameQueue = LinkedBlockingQueue(15)
+            synchronized(ptsLock) {
+                anchorAudioPtsMs = null
+                anchorPlayedMs = 0L
+            }
+            playbackFailed.set(false)
+            lastPrepareFailure = null
+            failureSource = null
+            var preparedDecoder: AudioDecoder? = null
+            var preparedRenderer: AudioRenderer? = null
+            return try {
+                val d = createDecoder()
+                preparedDecoder = d
+                if (startPaused) {
+                    preparedRenderer = createRenderer(d).also { it.pause() }
+                }
+                val committed =
+                    synchronized(preparationLock) {
+                        if (preparationGeneration != generation) {
+                            false
+                        } else {
+                            preparingInputStream = null
+                            decoder = d
+                            renderer = preparedRenderer
+                            preparedRenderer?.setVolume(effectiveVolume())
+                            preparedRenderer?.normalizationGain = normalizationGain
+                            isPaused = startPaused
+                            isRunning = false
+                            acceptingSeeks = true
+                            true
+                        }
+                    }
+                if (!committed) {
+                    runCatching { preparedRenderer?.close() }
+                    runCatching { d.close() }
+                }
+                signalStateChanged()
+                committed
+            } catch (error: Exception) {
+                runCatching { preparedRenderer?.close() }
+                runCatching { preparedDecoder?.close() }
+                synchronized(preparationLock) {
+                    if (preparationGeneration == generation) {
                         preparingInputStream = null
-                        decoder = d
-                        renderer = preparedRenderer
-                        preparedRenderer?.setVolume(effectiveVolume())
-                        preparedRenderer?.normalizationGain = normalizationGain
-                        isPaused = startPaused
                         isRunning = false
-                        acceptingSeeks = true
-                        true
+                        lastPrepareFailure = error
                     }
                 }
-            if (!committed) {
-                runCatching { preparedRenderer?.close() }
-                runCatching { d.close() }
+                false
+            } finally {
+                preparation.countDown()
             }
-            signalStateChanged()
-            committed
-        } catch (error: Exception) {
-            runCatching { preparedRenderer?.close() }
-            runCatching { preparedDecoder?.close() }
-            synchronized(preparationLock) {
-                if (preparationGeneration == generation) {
-                    preparingInputStream = null
-                    isRunning = false
-                    lastPrepareFailure = error
-                }
-            }
-            false
         }
     }
 
@@ -247,24 +275,51 @@ class AudioPlayer(
             it.setPlaybackPitch(currentPlaybackPitch)
         }
 
-    private fun ensureRenderer(decoder: AudioDecoder): AudioRenderer? =
-        synchronized(preparationLock) {
-            renderer?.let { return@synchronized it }
-            try {
-                createRenderer(decoder).also { renderer = it }
-            } catch (error: Exception) {
-                lastPrepareFailure = error
-                reportPlaybackFailure(error, AudioPlayerFailureSource.RENDERER)
+    private fun ensureRenderer(decoder: AudioDecoder): AudioRenderer? {
+        renderer?.let { return it }
+        return try {
+            val preparedRenderer = createRenderer(decoder)
+            val committed =
+                synchronized(preparationLock) {
+                    if (closeStarted.get() || this.decoder !== decoder) {
+                        false
+                    } else {
+                        renderer = preparedRenderer
+                        true
+                    }
+                }
+            if (committed) {
+                preparedRenderer
+            } else {
+                preparedRenderer.close()
                 null
             }
+        } catch (error: Exception) {
+            lastPrepareFailure = error
+            reportPlaybackFailure(error, AudioPlayerFailureSource.RENDERER)
+            null
         }
+    }
 
     fun play() {
-        if (decodeThread?.isAlive == true || renderThread?.isAlive == true) return
+        synchronized(seekLock) { startPlayback() }
+    }
+
+    private fun startPlayback() {
+        if (closeStarted.get() || decodeThread?.isAlive == true || renderThread?.isAlive == true) return
 
         val d = decoder ?: return
         val r = ensureRenderer(d) ?: return
+        synchronized(preparationLock) {
+            if (closeStarted.get()) return
+            startWorkers(d, r)
+        }
+    }
 
+    private fun startWorkers(
+        d: AudioDecoder,
+        r: AudioRenderer,
+    ) {
         isRunning = true
         isPaused = false
         playbackWasRequested = true
@@ -336,10 +391,13 @@ class AudioPlayer(
                             if (streamFailure != null) AudioPlayerFailureSource.STREAM else AudioPlayerFailureSource.DECODER,
                         )
                     }
+                } finally {
+                    workerThreads -= Thread.currentThread()
                 }
             }.apply {
                 priority = Thread.NORM_PRIORITY + 2
                 name = "AudioDecoder-Thread"
+                workerThreads += this
                 start()
             }
 
@@ -408,14 +466,19 @@ class AudioPlayer(
                 } catch (e: Exception) {
                     if (renderer === r && isRunning) reportPlaybackFailure(e, AudioPlayerFailureSource.RENDERER)
                 } finally {
-                    if (renderer === r) {
-                        isRunning = false
-                        signalStateChanged()
+                    try {
+                        if (renderer === r) {
+                            isRunning = false
+                            signalStateChanged()
+                        }
+                    } finally {
+                        workerThreads -= Thread.currentThread()
                     }
                 }
             }.apply {
                 priority = Thread.NORM_PRIORITY + 2
                 name = "AudioRenderer-Thread"
+                workerThreads += this
                 start()
             }
     }
@@ -457,6 +520,7 @@ class AudioPlayer(
 
     fun resume() {
         synchronized(seekLock) {
+            if (closeStarted.get()) return
             playbackWasRequested = true
             if (!hasFailed && (atEnd || (getDuration() > 0L && getCurrentPosition() >= getDuration()))) {
                 requestSeek(0L)
@@ -464,8 +528,11 @@ class AudioPlayer(
             if (!hasFailed && decodeThread?.isAlive != true && renderThread?.isAlive != true) {
                 play()
             } else {
-                renderer?.resume()
-                isPaused = false
+                synchronized(preparationLock) {
+                    if (closeStarted.get()) return
+                    renderer?.resume()
+                    isPaused = false
+                }
             }
         }
         signalStateChanged()
@@ -571,17 +638,22 @@ class AudioPlayer(
                                     seekLock.notifyAll()
                                 }
                             } finally {
-                                synchronized(seekLock) {
-                                    if (seekThread === Thread.currentThread()) {
-                                        seekThread = null
-                                        isSeeking = false
+                                try {
+                                    synchronized(seekLock) {
+                                        if (seekThread === Thread.currentThread()) {
+                                            seekThread = null
+                                            isSeeking = false
+                                        }
                                     }
+                                    signalStateChanged()
+                                } finally {
+                                    workerThreads -= Thread.currentThread()
                                 }
-                                signalStateChanged()
                             }
                         }.apply {
                             name = "AudioSeek-Thread"
                             isDaemon = true
+                            workerThreads += this
                             start()
                         }
                 }
@@ -708,36 +780,49 @@ class AudioPlayer(
     internal val workersActive: Boolean
         get() = decodeThread?.isAlive == true || renderThread?.isAlive == true
 
-    fun close() {
-        if (!beginClose()) return
-        finishClose()
+    fun close(): Deferred<Unit> = closeInternal(asynchronous = false)
+
+    fun closeAsync(): Deferred<Unit> = closeInternal(asynchronous = true)
+
+    internal fun dispose(asynchronous: Boolean): Deferred<Unit> {
+        synchronized(preparationLock) { disposed = true }
+        return closeInternal(asynchronous)
     }
 
-    fun closeAsync() {
-        if (!beginClose()) return
-        Thread(::finishClose).apply {
-            name = "AudioClose-Thread"
-            isDaemon = true
-            start()
-        }
-    }
-
-    private fun beginClose(): Boolean {
-        if (!closeStarted.compareAndSet(false, true)) return false
+    private fun closeInternal(
+        asynchronous: Boolean,
+        requested: Boolean = true,
+    ): Deferred<Unit> {
+        val completion =
+            synchronized(preparationLock) {
+                if (requested) closeRequests++
+                if (!closeStarted.compareAndSet(false, true)) return closeCompletion
+                // Invalidate unpublished preparation before the background close thread starts.
+                preparationGeneration++
+                closeCompletion
+            }
         acceptingSeeks = false
         isRunning = false
         isPaused = false
         playbackWasRequested = false
         renderer?.pause()
         signalStateChanged()
-        return true
+        if (asynchronous) {
+            Thread { finishClose(completion) }.apply {
+                name = "AudioClose-Thread"
+                isDaemon = true
+                start()
+            }
+        } else {
+            finishClose(completion)
+        }
+        return completion
     }
 
-    private fun finishClose() {
-        val pendingInput =
+    private fun finishClose(completion: CompletableDeferred<Unit>) {
+        val (pendingInput, preparation) =
             synchronized(preparationLock) {
-                preparationGeneration++
-                preparingInputStream.also { preparingInputStream = null }
+                preparingInputStream.also { preparingInputStream = null } to preparationFinished
             }
         runCatching { pendingInput?.close() }
         val activeSeek =
@@ -773,21 +858,6 @@ class AudioPlayer(
         }
 
         val activeWorkers = listOfNotNull(activeSeek, activeDecoder, activeRenderer).filter { it.isAlive }
-        if (activeWorkers.isEmpty()) {
-            currentRenderer?.close()
-            currentDecoder?.close()
-        } else {
-            Thread {
-                activeWorkers.forEach { runCatching { it.join() } }
-                runCatching { currentRenderer?.close() }
-                runCatching { currentDecoder?.close() }
-            }.apply {
-                name = "AudioCleanup-Thread"
-                isDaemon = true
-                start()
-            }
-        }
-
         renderer = null
         decoder = null
         decodeThread = null
@@ -798,6 +868,48 @@ class AudioPlayer(
             activeSeekPosition = null
             seekFailure = null
             seekLock.notifyAll()
+        }
+        val cleanup = {
+            var interrupted = false
+            try {
+                // Never free native memory while an interrupted worker or an unpublished prepare still owns it.
+                activeWorkers.forEach { worker ->
+                    while (worker.isAlive) {
+                        try {
+                            worker.join()
+                        } catch (_: InterruptedException) {
+                            interrupted = true
+                        }
+                    }
+                }
+                while (preparation.count > 0L) {
+                    try {
+                        preparation.await()
+                    } catch (_: InterruptedException) {
+                        interrupted = true
+                    }
+                }
+                try {
+                    currentRenderer?.close()
+                } finally {
+                    currentDecoder?.close()
+                }
+                completion.complete(Unit)
+            } catch (error: Throwable) {
+                completion.completeExceptionally(error)
+            } finally {
+                if (interrupted) Thread.currentThread().interrupt()
+            }
+            Unit
+        }
+        if (activeWorkers.isEmpty() && preparation.count == 0L) {
+            cleanup()
+        } else {
+            Thread(cleanup).apply {
+                name = "AudioCleanup-Thread"
+                isDaemon = true
+                start()
+            }
         }
     }
 

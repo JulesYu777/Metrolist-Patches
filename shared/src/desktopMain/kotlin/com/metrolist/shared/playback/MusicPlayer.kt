@@ -90,6 +90,8 @@ class MusicPlayer(
 
     private val sampleChanges = Channel<Unit>(Channel.CONFLATED)
     private val playerLock = Any()
+    private val ownedAudioPlayers = linkedSetOf<AudioPlayer>()
+    private var released = false
     private var earlyStreamFailureInstanceId = 0L
     private var progressUiVisible = false
     private var transitionSampling: Triple<Long, Long?, Long?>? = null
@@ -574,7 +576,7 @@ class MusicPlayer(
                     true
                 }
             }
-        if (!accepted) playbackPlayer.close()
+        if (!accepted) closeAudioPlayer(playbackPlayer, asynchronous = false)
         return accepted
     }
 
@@ -628,11 +630,14 @@ class MusicPlayer(
                 }
             }
         val candidate =
-            createAudioPlayer().also {
-                it.setVolume(0f)
-                it.setNormalizationGain(preparedResource.normalizationGain())
-                it.videoEnabled = videoEnabled
-                it.videoFrameListener = audioPlayer.videoFrameListener
+            synchronized(playerLock) {
+                if (released) return false
+                createAudioPlayer().also {
+                    it.setVolume(0f)
+                    it.setNormalizationGain(preparedResource.normalizationGain())
+                    it.videoEnabled = videoEnabled
+                    it.videoFrameListener = audioPlayer.videoFrameListener
+                }
             }
         PlaybackEventLog.info(
             PlaybackEventKind.PLAYER,
@@ -653,7 +658,7 @@ class MusicPlayer(
                 profileId = preparedResource.profileId,
                 error = candidate.prepareFailure,
             )
-            candidate.close()
+            closeAudioPlayer(candidate, asynchronous = false)
             return false
         }
         var interruptedSource: AudioPlayer? = null
@@ -686,7 +691,7 @@ class MusicPlayer(
                         }
                     }
                 if (position == null) {
-                    candidate.close()
+                    closeAudioPlayer(candidate, asynchronous = false)
                     return false
                 }
                 position
@@ -731,23 +736,23 @@ class MusicPlayer(
                     } == true
                 }
             if (!ready) {
-                candidate.close()
+                closeAudioPlayer(candidate, asynchronous = false)
                 return false
             }
         } else if (targetPositionMs > 0L && !candidate.seekToAwait(targetPositionMs, RECOVERY_SEEK_TIMEOUT_MS)) {
             onPrepareFailure(candidate.prepareFailure ?: IllegalStateException("Audio seek did not become ready"))
-            candidate.close()
+            closeAudioPlayer(candidate, asynchronous = false)
             resumeInterruptedSource()
             return false
         }
         if (!warmingReplacement && !candidate.prebuffer()) {
             onPrepareFailure(candidate.prepareFailure ?: IllegalStateException("Audio prebuffer did not become ready"))
-            candidate.close()
+            closeAudioPlayer(candidate, asynchronous = false)
             resumeInterruptedSource()
             return false
         }
         if (!shouldCommit()) {
-            candidate.close()
+            closeAudioPlayer(candidate, asynchronous = false)
             resumeInterruptedSource()
             return false
         }
@@ -758,7 +763,7 @@ class MusicPlayer(
         var stoppedPlayback: Pair<Long, Long>? = null
         val previous =
             synchronized(playerLock) {
-                if (!shouldCommit()) return@synchronized null
+                if (released || !shouldCommit()) return@synchronized null
                 if (
                     recoveryPlaybackInstanceId != null &&
                     (
@@ -809,11 +814,11 @@ class MusicPlayer(
                 old
             }
         if (!committed) {
-            candidate.close()
+            closeAudioPlayer(candidate, asynchronous = false)
             resumeInterruptedSource()
             return false
         }
-        previous?.closeAsync()
+        previous?.let { closeAudioPlayer(it) }
         stoppedPlayback?.let { (instanceId, stoppedPositionMs) ->
             playbackReporter.onPlaybackStopped(instanceId, stoppedPositionMs)
         }
@@ -943,7 +948,7 @@ class MusicPlayer(
                 if (replacementSong != null) resumePlayback ?: pendingPlaybackIntent ?: audioPlayer.wantsPlayback else null
             pendingPlaybackIntentIsExplicit = replacementSong != null && resumePlayback != null
             pendingPlaybackHeldForSeek = replacementSong != null && holdForSeek
-            audioPlayer.closeAsync()
+            closeAudioPlayer(audioPlayer)
             _loadError.value = null
             _loadFailure.value = null
             _currentPosition.value = 0L
@@ -1204,9 +1209,10 @@ class MusicPlayer(
     fun getAudioSessionId(): Int = audioPlayer.getAudioSessionId()
 
     fun release() {
-        var releasedPlayer: AudioPlayer? = null
+        var releasedPlayers: List<AudioPlayer> = emptyList()
         val playback =
             synchronized(playerLock) {
+                released = true
                 val stopped = currentPlaybackInstanceId.takeIf { it > 0L }?.let { it to audioPlayer.getCurrentPosition() }
                 primaryVideoId = null
                 currentPlaybackInstanceId = 0L
@@ -1216,10 +1222,10 @@ class MusicPlayer(
                 pendingPlaybackIntent = null
                 pendingPlaybackIntentIsExplicit = false
                 pendingPlaybackHeldForSeek = false
-                releasedPlayer = audioPlayer
+                releasedPlayers = ownedAudioPlayers.toList()
                 stopped
             }
-        releasedPlayer?.closeAsync()
+        releasedPlayers.forEach { closeAudioPlayer(it) }
         playback?.let { (instanceId, positionMs) -> playbackReporter.onPlaybackStopped(instanceId, positionMs) }
         cancelNext()
         val reporters = synchronized(playerLock) { playbackReporters.toList() }
@@ -1231,6 +1237,23 @@ class MusicPlayer(
         scope.cancel()
     }
 
+    /** Waits for active, preparing and previously retired audio resources after stopping playback. */
+    suspend fun releaseAndAwait() {
+        release()
+        val retiring = synchronized(playerLock) { ownedAudioPlayers.toList() }
+        retiring.forEach { it.dispose(asynchronous = true).await() }
+    }
+
+    private fun closeAudioPlayer(
+        player: AudioPlayer,
+        asynchronous: Boolean = true,
+    ) {
+        val completion = player.dispose(asynchronous)
+        completion.invokeOnCompletion { error ->
+            if (error == null) synchronized(playerLock) { ownedAudioPlayers -= player }
+        }
+    }
+
     fun prepareNextTrack(
         resource: PlaybackResource,
         expectedCurrentPlaybackInstanceId: Long = currentPlaybackInstanceId,
@@ -1238,22 +1261,23 @@ class MusicPlayer(
         startPaused: Boolean = false,
         shouldCommit: () -> Boolean = { true },
     ): PlaybackPreloadToken? {
-        val preloadPlayer =
-            createAudioPlayer().also {
-                it.videoEnabled = videoEnabled
-                it.videoFrameListener = videoFrameListener
-            }
-        val preloadReporter = YouTubePlaybackReporter(scope, GlobalYouTubeRepository.instance)
+        val preloadPlayer: AudioPlayer
         var previousPlayer: AudioPlayer? = null
         var previousReporter: YouTubePlaybackReporter? = null
         var previousPlaybackInstanceId = 0L
         val generation =
             synchronized(playerLock) {
-                if (!shouldCommit() || currentPlaybackInstanceId != expectedCurrentPlaybackInstanceId ||
+                if (released || !shouldCommit() || currentPlaybackInstanceId != expectedCurrentPlaybackInstanceId ||
                     primaryVideoId != expectedCurrentVideoId
                 ) {
                     return null
                 }
+                preloadPlayer =
+                    createAudioPlayer().also {
+                        it.videoEnabled = videoEnabled
+                        it.videoFrameListener = videoFrameListener
+                    }
+                val preloadReporter = YouTubePlaybackReporter(scope, GlobalYouTubeRepository.instance)
                 nextGeneration++
                 previousPlayer = nextPlayer
                 previousReporter = nextPlaybackReporter
@@ -1278,7 +1302,7 @@ class MusicPlayer(
             reporter.onPlaybackStopped(previousPlaybackInstanceId, previousPlayer?.getCurrentPosition() ?: 0L)
             retirePlaybackReporter(reporter)
         }
-        previousPlayer?.close()
+        previousPlayer?.let { closeAudioPlayer(it, asynchronous = false) }
         return try {
             val prepared = preloadPlayer.prepareResource(resource, startPaused = true)
             if (!prepared) {
@@ -1344,7 +1368,7 @@ class MusicPlayer(
             it.onPlaybackStopped(playbackInstanceId, player.getCurrentPosition())
             retirePlaybackReporter(it)
         }
-        player.close()
+        closeAudioPlayer(player, asynchronous = false)
     }
 
     fun setNextVolume(level: Float) {
@@ -1425,7 +1449,7 @@ class MusicPlayer(
             _currentPosition.value = next.getCurrentPosition()
             _bufferedPosition.value = next.getBufferedPositionMs()
             _duration.value = next.getDuration()
-            previousPlayer.closeAsync()
+            closeAudioPlayer(previousPlayer)
             if (resumePromotedPlayer) next.resume()
             _isPlaying.value = resumePromotedPlayer || next.isPlaying()
         }
@@ -1484,7 +1508,7 @@ class MusicPlayer(
                 it.onPlaybackStopped(cancelledPlaybackInstanceId, cancelledPlayer.getCurrentPosition())
                 retirePlaybackReporter(it)
             }
-            cancelledPlayer.closeAsync()
+            closeAudioPlayer(cancelledPlayer)
         }
     }
 
@@ -1764,7 +1788,7 @@ class MusicPlayer(
                                 }
                             }
                         }
-                    if (failedNextPlayer) failedPlayer.closeAsync()
+                    if (failedNextPlayer) closeAudioPlayer(failedPlayer)
                     failedReporter?.let { reporter ->
                         if (failedNextPlayer) {
                             reporter.onPlaybackStopped(failedPlaybackInstanceId, failedPositionMs)
@@ -1832,6 +1856,7 @@ class MusicPlayer(
                 }
             },
         ).also {
+            synchronized(playerLock) { ownedAudioPlayers += it }
             it.setPlaybackSpeed(_playbackSpeed.value)
             it.setPlaybackPitch(_playbackPitch.value)
             it.setAudioOutputEnabled(audioOutputEnabled)
@@ -1848,8 +1873,8 @@ class MusicPlayer(
         val replacement =
             synchronized(playerLock) {
                 if (
-                    expectedPendingTransitionId != null &&
-                    currentPendingTransitionId != expectedPendingTransitionId
+                    released ||
+                    (expectedPendingTransitionId != null && currentPendingTransitionId != expectedPendingTransitionId)
                 ) {
                     return@synchronized null
                 }
@@ -1879,7 +1904,7 @@ class MusicPlayer(
                 audioPlayer to currentPlaybackInstanceId
             }
         if (replacement == null) return null
-        previousPlayer?.closeAsync()
+        previousPlayer?.let { closeAudioPlayer(it) }
         stoppedPlayback?.let { (instanceId, positionMs) ->
             playbackReporter.onPlaybackStopped(instanceId, positionMs)
         }
