@@ -1,5 +1,7 @@
 package com.metrolist.shared.db
 
+import androidx.sqlite.SQLiteConnection
+import androidx.sqlite.SQLiteDriver
 import com.metrolist.shared.db.entities.AlbumEntity
 import com.metrolist.shared.db.entities.CachedAudioEntity
 import com.metrolist.shared.db.entities.KIND_DOWNLOAD
@@ -253,7 +255,14 @@ class PlaylistLibraryStatsTest {
     fun largeLibrariesKeepPlaylistStatisticsWithinSqliteParameterLimits() =
         runBlocking {
             val directory = Files.createTempDirectory("playlist-stats-bind-limit")
-            val database = getDesktopDatabaseBuilder(directory.resolve("music.db?limit_variable_number=999").toFile()).build()
+            val database =
+                getDesktopDatabaseBuilder(directory.resolve("music.db").toFile())
+                    .setDriver(
+                        object : SQLiteDriver {
+                            override fun open(fileName: String): SQLiteConnection =
+                                JdbcSQLiteDriver().open("$fileName?limit_variable_number=999")
+                        },
+                    ).build()
             try {
                 val dao = database.dao()
                 val ids = (0..1000).map { "playlist-$it" }

@@ -10,6 +10,22 @@ import kotlin.test.assertTrue
 
 class CrashStoreTest {
     @Test
+    fun savingTheSameReportReplacesItsContentsAndPendingMarker() {
+        val directory = createTempDirectory("crash-replace").toFile()
+        try {
+            val store = FileCrashStore(directory)
+            store.save(CrashReport(1, "14", "test", "first", "1-1"))
+            store.save(CrashReport(1, "14", "test", "updated", "1-1"))
+            val reopened = FileCrashStore(directory)
+            assertEquals("updated", reopened.list().single().stackTrace)
+            assertEquals("1-1", reopened.pendingReportId())
+            assertFalse(directory.listFiles()!!.any { it.extension == "tmp" })
+        } finally {
+            directory.deleteRecursively()
+        }
+    }
+
+    @Test
     fun unshownReportSurvivesRestartAndAcknowledgementCannotClearANewerCrash() {
         val directory = createTempDirectory("crash-pending").toFile()
         try {

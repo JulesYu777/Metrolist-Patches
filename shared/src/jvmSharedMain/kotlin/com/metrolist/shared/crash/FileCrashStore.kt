@@ -3,6 +3,9 @@ package com.metrolist.shared.crash
 import kotlinx.serialization.json.Json
 import java.io.File
 import java.io.RandomAccessFile
+import java.nio.file.AtomicMoveNotSupportedException
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 
 class FileCrashStore(
     private val directory: File,
@@ -19,11 +22,11 @@ class FileCrashStore(
                     stream.write(json.encodeToString(report.redacted()).toByteArray())
                     stream.fd.sync()
                 }
-                check(temporary.renameTo(destination)) { "Could not publish crash report" }
+                moveReplacing(temporary, destination)
                 reports().drop(50).forEach { File(directory, "${it.id}.json").delete() }
                 val marker = File(directory, "pending.tmp")
                 marker.writeText(report.id)
-                check(marker.renameTo(File(directory, "pending")))
+                moveReplacing(marker, File(directory, "pending"))
             } finally {
                 temporary.delete()
             }
@@ -67,6 +70,17 @@ class FileCrashStore(
             check(directory.isDirectory || directory.mkdirs())
             RandomAccessFile(File(directory, ".lock"), "rw").use { file -> file.channel.lock().use { block() } }
         }
+
+    private fun moveReplacing(
+        source: File,
+        target: File,
+    ) {
+        try {
+            Files.move(source.toPath(), target.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+        } catch (_: AtomicMoveNotSupportedException) {
+            Files.move(source.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING)
+        }
+    }
 
     private companion object {
         val lock = Any()

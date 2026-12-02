@@ -224,7 +224,15 @@ class CastProtocolTest {
                 .get(proxy) as ThreadPoolExecutor
 
         try {
-            repeat(12) { clients += Socket(address, proxy.port).apply { soTimeout = 5_000 } }
+            runBlocking {
+                repeat(12) { index ->
+                    clients += Socket(address, proxy.port).apply { soTimeout = 5_000 }
+                    // Keep pending connections out of the OS backlog while filling the worker queue.
+                    withTimeout(5_000) {
+                        while (workers.taskCount < index + 1L) yield()
+                    }
+                }
+            }
             Socket(address, proxy.port).use { rejected ->
                 rejected.soTimeout = 5_000
                 assertEquals(-1, rejected.getInputStream().read())
