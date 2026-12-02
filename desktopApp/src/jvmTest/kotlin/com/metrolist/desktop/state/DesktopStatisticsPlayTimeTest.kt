@@ -36,9 +36,10 @@ class DesktopStatisticsPlayTimeTest {
             withDatabase { database ->
                 var now = START
                 val history =
-                    DesktopPlaybackHistory({ now }) { song, playTimeMs ->
-                        database.recordHistoryPlay(song, now, playTimeMs = playTimeMs)
-                    }
+                    DesktopPlaybackHistory(
+                        nowMs = { now },
+                        record = { song, playTimeMs -> database.recordHistoryPlay(song, now, playTimeMs = playTimeMs) },
+                    )
                 history.restart(first, true)
                 now += 200_000
                 history.finalizeSession(
@@ -65,9 +66,10 @@ class DesktopStatisticsPlayTimeTest {
             withDatabase { database ->
                 var now = START
                 val history =
-                    DesktopPlaybackHistory({ now }) { song, playTimeMs ->
-                        database.recordHistoryPlay(song, now, playTimeMs = playTimeMs)
-                    }
+                    DesktopPlaybackHistory(
+                        nowMs = { now },
+                        record = { song, playTimeMs -> database.recordHistoryPlay(song, now, playTimeMs = playTimeMs) },
+                    )
                 history.restart(first, true)
                 now += 90_000
                 history.finalizeSession(reportingEnabled = true, minDurationMs = 30_000, pauseHistory = false, close = true)
