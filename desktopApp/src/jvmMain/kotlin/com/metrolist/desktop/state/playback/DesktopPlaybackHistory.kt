@@ -17,6 +17,9 @@ internal class DesktopPlaybackHistory(
     private val record: suspend (SongItem, Long) -> Unit = { song, playTimeMs ->
         HistoryRepository.recordPlay(song, playTimeMs = playTimeMs)
     },
+    private val reportStorageFailure: (Exception) -> Unit = { error ->
+        Logger.w("DeviceConnectReporting", "local-history outcome=failure type=${error::class.simpleName}", error)
+    },
 ) {
     var currentSongId: String? = null
         private set
@@ -100,8 +103,8 @@ internal class DesktopPlaybackHistory(
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (error: Exception) {
-            Logger.w("DeviceConnectReporting", "local-history outcome=failure type=${error::class.simpleName}")
-            throw error
+            if (!error.isHistoryStorageFailure()) throw error
+            reportStorageFailure(error)
         }
     }
 }

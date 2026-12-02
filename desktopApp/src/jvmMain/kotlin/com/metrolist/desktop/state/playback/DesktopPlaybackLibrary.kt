@@ -20,6 +20,7 @@ import com.metrolist.shared.playlist.PlaylistAddBatchResult
 import com.metrolist.shared.playlist.addSongToStoredPlaylist
 import com.metrolist.shared.playlist.addSongsToLocalPlaylist
 import com.metrolist.shared.state.GlobalYouTubeRepository
+import com.metrolist.shared.utils.Logger
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -109,17 +110,27 @@ internal class DesktopPlaybackLibrary(
     fun refreshHistory(): Job =
         scope.launch {
             suspend fun publishLocal() {
-                val (recent, top) = withContext(Dispatchers.IO) { readRecentHistory() to readTopSongs() }
-                historyEntries = recent
-                topSongs = top
+                try {
+                    val (recent, top) = withContext(Dispatchers.IO) { readRecentHistory() to readTopSongs() }
+                    historyEntries = recent
+                    topSongs = top
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (error: Exception) {
+                    if (!error.isHistoryStorageFailure()) throw error
+                    Logger.w("DeviceConnectReporting", "local-history refresh outcome=failure type=${error::class.simpleName}", error)
+                }
             }
             publishLocal()
-            try {
-                if (withContext(Dispatchers.IO) { syncHistory() }) publishLocal()
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (_: Exception) {
-            }
+            val synced =
+                try {
+                    withContext(Dispatchers.IO) { syncHistory() }
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    false
+                }
+            if (synced) publishLocal()
         }
 
     private var fetchUserPlaylistsJob: Job? = null

@@ -1,22 +1,34 @@
 package com.metrolist.desktop.state
 
+import androidx.sqlite.SQLiteException
 import com.metrolist.desktop.state.playback.DesktopPlaybackHistory
 import com.metrolist.shared.model.SongItem
 import com.metrolist.shared.settings.Settings
 import com.russhwolf.settings.PropertiesSettings
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
+import java.io.IOException
+import java.sql.SQLException
 import java.util.Properties
 import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertNull
+import kotlin.test.assertTrue
 
 class DesktopPlaybackHistoryTest {
     private var previousSettings: Settings? = null
@@ -126,6 +138,116 @@ class DesktopPlaybackHistoryTest {
             history.recordPreviousSong(second.first, second.second, true, 30_000L, false)
             assertEquals(listOf(enriched to 40_000L, enriched to 40_000L), recorded)
             assertEquals(0L, history.elapsedMs())
+        }
+
+    @Test
+    fun storageFailuresDoNotEndCollectLatestOrCancelTheOrdinaryParentJob() =
+        runBlocking {
+            for (failure in listOf(IOException("disk"), SQLException("database"), SQLiteException("sqlite"))) {
+                var now = 0L
+                var attempts = 0
+                val reports = mutableListOf<Exception>()
+                val recorded = mutableListOf<Pair<SongItem, Long>>()
+                val history =
+                    DesktopPlaybackHistory(
+                        { now },
+                        { selected, time ->
+                            if (++attempts == 1) throw failure
+                            recorded += selected to time
+                        },
+                        reportStorageFailure = { reports += it },
+                    )
+                val parent = Job(coroutineContext[Job])
+                val scope = CoroutineScope(coroutineContext + parent)
+                val transitions = Channel<SongItem?>(Channel.UNLIMITED)
+                val completed = Channel<Unit>(Channel.UNLIMITED)
+                val later = song.copy(id = "later")
+                history.restart(song, true)
+                val collector =
+                    scope.launch {
+                        transitions.receiveAsFlow().collectLatest { next ->
+                            history.finalizeSession(next, next != null, true, 30_000L, false)
+                            completed.send(Unit)
+                        }
+                    }
+                try {
+                    now = 40_000L
+                    transitions.send(later)
+                    completed.receive()
+                    assertTrue(parent.isActive)
+                    assertTrue(collector.isActive)
+                    assertEquals(listOf(failure), reports)
+                    assertEquals(later.id, history.currentSongId)
+                    now = 80_000L
+                    transitions.send(null)
+                    completed.receive()
+                    assertEquals(2, attempts)
+                    assertEquals(listOf(later to 40_000L), recorded)
+                    assertTrue(parent.isActive)
+                    assertTrue(collector.isActive)
+                } finally {
+                    parent.cancel()
+                    collector.join()
+                    transitions.close()
+                    completed.close()
+                }
+            }
+        }
+
+    @Test
+    fun cancellingAnInFlightRecordDoesNotReportAStorageFailure() =
+        runBlocking {
+            val entered = CompletableDeferred<Unit>()
+            val reports = mutableListOf<Exception>()
+            var continued = false
+            val history =
+                DesktopPlaybackHistory(
+                    { 0L },
+                    { _, _ ->
+                        entered.complete(Unit)
+                        awaitCancellation()
+                    },
+                    { reports += it },
+                )
+            val task = launch {
+                history.recordPreviousSong(song, 40_000L, true, 30_000L, false)
+                continued = true
+            }
+            entered.await()
+            task.cancel()
+            task.join()
+            assertTrue(task.isCancelled)
+            assertFalse(continued)
+            assertTrue(reports.isEmpty())
+        }
+
+    @Test
+    fun recordCancellationAndProgrammingFailuresPropagateWithoutStorageReporting() =
+        runBlocking {
+            val failures =
+                listOf(
+                    CancellationException("cancelled"),
+                    IllegalStateException("invalid state"),
+                    IllegalArgumentException("invalid argument"),
+                    NullPointerException("bug"),
+                    AssertionError("invariant"),
+                )
+            for (failure in failures) {
+                val reports = mutableListOf<Exception>()
+                val history = DesktopPlaybackHistory({ 0L }, { _, _ -> throw failure }, { reports += it })
+                val thrown = assertFailsWith<Throwable> { history.recordPreviousSong(song, 40_000L, true, 30_000L, false) }
+                assertEquals(failure::class, thrown::class)
+                assertEquals(failure.message, thrown.message)
+                assertTrue(reports.isEmpty())
+                history.restart(song, true)
+                val finalized =
+                    assertFailsWith<Throwable> {
+                        history.finalizeSession(reportingEnabled = true, minDurationMs = 0L, pauseHistory = false)
+                    }
+                assertEquals(failure::class, finalized::class)
+                assertEquals(failure.message, finalized.message)
+                assertTrue(reports.isEmpty())
+            }
         }
 
     private val song = SongItem(id = "played", title = "Played", artists = emptyList(), thumbnail = null, album = null)

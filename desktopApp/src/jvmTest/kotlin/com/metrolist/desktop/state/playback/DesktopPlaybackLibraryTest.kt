@@ -24,7 +24,11 @@ import io.ktor.http.HttpHeaders
 import io.ktor.http.content.TextContent
 import io.ktor.http.headersOf
 import io.ktor.serialization.kotlinx.json.json
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineExceptionHandler
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.NonCancellable
@@ -45,6 +49,7 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import java.io.IOException
 import java.nio.file.Files
 import java.util.Properties
 import kotlin.test.Test
@@ -569,6 +574,78 @@ class DesktopPlaybackLibraryTest {
             library.dismissAddToPlaylist()
             assertNull(library.showAddToPlaylistSong)
             assertFalse(library.isUserPlaylistsLoading)
+        }
+
+    @Test
+    fun localHistoryReadFailurePreservesSnapshotAndAllowsLaterRefresh() =
+        runBlocking {
+            val parent = Job(coroutineContext[Job])
+            val scope = CoroutineScope(coroutineContext + parent)
+            val ranking = listOf(HistoryStat("song", "Song", "Artist", null, null, 1, 1L))
+            var fail = false
+            val library =
+                DesktopPlaybackLibrary(
+                    scope = scope,
+                    database = { error("Injected history readers do not use a database") },
+                    readRecentHistory = { emptyList() },
+                    readTopSongs = { if (fail) throw IOException("disk") else ranking },
+                    syncHistory = { false },
+                )
+            try {
+                library.refreshHistory().join()
+                assertEquals(ranking, library.topSongs)
+                fail = true
+                val failedRead = library.refreshHistory()
+                failedRead.join()
+                assertFalse(failedRead.isCancelled)
+                assertTrue(parent.isActive)
+                assertEquals(ranking, library.topSongs)
+                fail = false
+                val later = library.refreshHistory()
+                later.join()
+                assertFalse(later.isCancelled)
+                assertEquals(ranking, library.topSongs)
+            } finally {
+                parent.cancel()
+            }
+        }
+
+    @Test
+    fun localHistoryCancellationAndProgrammingFailuresPropagateBeforeAndAfterSync() =
+        runBlocking {
+            for (afterSync in listOf(false, true)) {
+                for (failure in listOf(CancellationException("cancelled"), IllegalStateException("bug"))) {
+                    val parent = Job()
+                    val reported = CompletableDeferred<Throwable>()
+                    val handler = CoroutineExceptionHandler { _, error -> reported.complete(error) }
+                    val scope = CoroutineScope(coroutineContext + parent + handler)
+                    var reads = 0
+                    val library =
+                        DesktopPlaybackLibrary(
+                            scope = scope,
+                            database = { error("Injected history readers do not use a database") },
+                            readRecentHistory = {
+                                if (++reads == if (afterSync) 2 else 1) throw failure
+                                emptyList()
+                            },
+                            readTopSongs = { emptyList() },
+                            syncHistory = { true },
+                        )
+                    try {
+                        val refresh = library.refreshHistory()
+                        refresh.join()
+                        assertTrue(refresh.isCancelled)
+                        assertEquals(failure is CancellationException, parent.isActive)
+                        if (failure !is CancellationException) {
+                            val error = reported.await()
+                            assertEquals(failure::class, error::class)
+                            assertEquals(failure.message, error.message)
+                        }
+                    } finally {
+                        parent.cancel()
+                    }
+                }
+            }
         }
 
     @Test
