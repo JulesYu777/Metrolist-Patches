@@ -785,4 +785,5 @@
     <string name="appearance_play_videos_in_mini_player" tools:ignore="MissingTranslation">用迷你播放器播放影片</string>
     <string name="appearance_play_videos_in_mini_player_desc" tools:ignore="MissingTranslation">迷你播放器關閉時，仍然顯示音樂影片</string>
     <string name="appearance_mini_player_swipe_sensitivity">滑動敏感度</string>
+    <string name="playback_error_rate_limited">YouTube 正在限制請求頻率，請稍後再試。</string>
 </resources>

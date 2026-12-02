@@ -3,6 +3,7 @@ package com.metrolist.shared.youtube.playback
 import com.metrolist.innertubex.extraction.StreamResolveException
 import com.metrolist.innertubex.sabr.SabrFailureKind
 import com.metrolist.innertubex.sabr.SabrProtocolException
+import com.metrolist.shared.playback.PlaybackFailureCategory
 import com.metrolist.shared.playback.PlaybackHttpStatusCarrier
 import kotlinx.coroutines.CancellationException
 
@@ -40,7 +41,7 @@ object PlaybackErrorMessages {
             }
 
             429 -> {
-                "HTTP 429 Too Many Requests: YouTube is rate-limiting media downloads."
+                "HTTP 429 Too Many Requests: YouTube is rate-limiting requests."
             }
 
             in 500..599 -> {
@@ -185,7 +186,13 @@ object PlaybackErrorMessages {
 
             is StreamResolveException -> {
                 buildString {
-                    append(streamResolveReason(error.reason))
+                    append(
+                        if (error.playbackFailureCategory() == PlaybackFailureCategory.RATE_LIMIT) {
+                            httpStatus(429)
+                        } else {
+                            streamResolveReason(error.reason)
+                        },
+                    )
                     error.diagnostics?.attempts?.takeIf { it.isNotEmpty() }?.let { attempts ->
                         append(" Client attempts: ")
                         append(
@@ -196,6 +203,8 @@ object PlaybackErrorMessages {
                     }
                 }
             }
+
+            is ExtractionRateLimitException -> error.message
 
             else -> {
                 if (error is PlaybackHttpStatusCarrier) {

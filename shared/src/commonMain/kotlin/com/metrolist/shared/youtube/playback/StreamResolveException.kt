@@ -3,6 +3,7 @@ package com.metrolist.shared.youtube.playback
 import com.metrolist.innertubex.extraction.StreamResolveException
 import com.metrolist.shared.playback.PlaybackErrorContext
 import com.metrolist.shared.playback.PlaybackFailureCategory
+import com.metrolist.shared.playback.findPlaybackHttpStatusCode
 import io.ktor.client.network.sockets.ConnectTimeoutException
 import io.ktor.client.network.sockets.SocketTimeoutException
 import io.ktor.client.plugins.HttpRequestTimeoutException
@@ -10,7 +11,9 @@ import kotlinx.coroutines.CancellationException
 
 fun StreamResolveException.playbackFailureCategory(): PlaybackFailureCategory =
     when (reason) {
-        StreamResolveException.Reason.NETWORK -> PlaybackFailureCategory.NETWORK
+        StreamResolveException.Reason.NETWORK -> {
+            if (findPlaybackHttpStatusCode() == 429) PlaybackFailureCategory.RATE_LIMIT else PlaybackFailureCategory.NETWORK
+        }
 
         StreamResolveException.Reason.UNAVAILABLE,
         StreamResolveException.Reason.EXPLICIT_UNSUPPORTED,

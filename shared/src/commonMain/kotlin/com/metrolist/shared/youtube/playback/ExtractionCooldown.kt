@@ -2,6 +2,7 @@ package com.metrolist.shared.youtube.playback
 
 import com.metrolist.innertubex.InnerTubeHttpException
 import com.metrolist.innertubex.extraction.StreamResolveException
+import com.metrolist.shared.playback.PlaybackHttpStatusCarrier
 import io.ktor.client.plugins.HttpRequestTimeoutException
 import io.ktor.client.plugins.api.Send
 import io.ktor.client.plugins.api.createClientPlugin
@@ -31,6 +32,7 @@ internal class ExtractionCooldown(
 ) {
     private val mutex = Mutex()
     private var untilMs = 0L
+    private var rateLimited = false
     private var backoffMs = 5_000L
     private var revision = 0L
     private var resolveFailures = 0
@@ -52,6 +54,7 @@ internal class ExtractionCooldown(
                 mutex.withLock {
                     if (resetOnSuccess && revision == startedRevision) {
                         untilMs = 0L
+                        rateLimited = false
                         backoffMs = 5_000L
                         resolveFailures = 0
                         failedClients.clear()
@@ -86,7 +89,10 @@ internal class ExtractionCooldown(
     ) = mutex.withLock {
         when {
             status == 429 -> {
-                trip(retryAfterDelayMs(retryAfter, wallTimeMs()))
+                trip(
+                    retryAfterDelayMs(retryAfter, wallTimeMs()),
+                    rateLimited = true,
+                )
                 throw deferred()
             }
 
@@ -117,8 +123,12 @@ internal class ExtractionCooldown(
         }
     }
 
-    private fun trip(retryAfterMs: Long? = null) {
+    private fun trip(
+        retryAfterMs: Long? = null,
+        rateLimited: Boolean = false,
+    ) {
         val now = elapsedMs()
+        if (now >= untilMs || rateLimited) this.rateLimited = rateLimited
         val delay = maxOf(backoffMs, retryAfterMs ?: 0L)
         untilMs = maxOf(untilMs, now + delay.coerceAtMost(Long.MAX_VALUE - now))
         backoffMs = (backoffMs * 2).coerceAtMost(60_000L)
@@ -131,12 +141,26 @@ internal class ExtractionCooldown(
         if (elapsedMs() < untilMs) throw deferred()
     }
 
-    private fun deferred() = ExtractionDeferred()
+    private fun deferred() =
+        ExtractionDeferred(if (rateLimited) ExtractionRateLimitException((untilMs - elapsedMs()).coerceAtLeast(0L)) else null)
+}
+
+internal class ExtractionRateLimitException(
+    val retryAfterMs: Long,
+) : Exception("Stream extraction is paused for at least $retryAfterMs ms after HTTP 429."), PlaybackHttpStatusCarrier {
+    override val playbackHttpStatusCode: Int = 429
 }
 
 // InnerTubeX catches ordinary failures to try another client; cancellation must escape that loop.
-internal class ExtractionDeferred : CancellationException() {
-    val failure = StreamResolveException(StreamResolveException.Reason.NETWORK, "Unable to fetch stream data from YouTube.")
+internal class ExtractionDeferred(
+    cause: Throwable? = null,
+) : CancellationException() {
+    val failure =
+        StreamResolveException(
+            StreamResolveException.Reason.NETWORK,
+            if (cause is ExtractionRateLimitException) "YouTube is rate-limiting stream requests." else "Unable to fetch stream data from YouTube.",
+            cause,
+        )
 }
 
 private class ExtractionAttempt(

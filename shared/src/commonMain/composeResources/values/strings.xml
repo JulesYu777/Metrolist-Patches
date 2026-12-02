@@ -4596,6 +4596,7 @@
     <string name="playback_error_no_music_video">No music video counterpart was found.</string>
     <!-- Translators: Error message about network in the playback. -->
     <string name="playback_error_network">Could not reach YouTube to fetch stream data.</string>
+    <string name="playback_error_rate_limited">YouTube is limiting requests. Please wait before trying again.</string>
     <!-- Translators: Error message about unknown resolution in the playback. -->
     <string name="playback_error_unknown_resolution">Unknown stream resolution error.</string>
     <!-- Translators: Error message about unknown in the playback. -->

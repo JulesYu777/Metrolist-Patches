@@ -795,4 +795,5 @@
     <string name="edit_playlist_cover">编辑播放列表封面</string>
     <string name="edit_playlist_cover_note">您的账号必须绑定电话号码并在 YouTube Music 上完成验证才能更改播放列表封面</string>
     <string name="discord_state">状态</string>
+    <string name="playback_error_rate_limited">YouTube 正在限制请求频率，请稍后再试。</string>
 </resources>

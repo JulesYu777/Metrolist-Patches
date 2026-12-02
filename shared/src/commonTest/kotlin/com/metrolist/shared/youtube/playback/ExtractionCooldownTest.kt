@@ -11,6 +11,15 @@ import com.metrolist.innertubex.extraction.PlayerConfig
 import com.metrolist.innertubex.extraction.StreamExtractor
 import com.metrolist.innertubex.extraction.StreamResolveException
 import com.metrolist.innertubex.extraction.YtConfigParser
+import com.metrolist.shared.generated.resources.Res
+import com.metrolist.shared.generated.resources.playback_error_rate_limited
+import com.metrolist.shared.playback.PlaybackFailureCategory
+import com.metrolist.shared.playback.PlaybackFailureClassifier
+import com.metrolist.shared.playback.PlaybackNetworkRecovery
+import com.metrolist.shared.playback.PlaybackRecoveryAction
+import com.metrolist.shared.playback.PlaybackRecoveryBudget
+import com.metrolist.shared.playback.PlaybackRecoveryPolicy
+import com.metrolist.shared.playback.findPlaybackHttpStatusCode
 import com.metrolist.shared.settings.Settings
 import com.russhwolf.settings.MapSettings
 import io.ktor.client.HttpClient
@@ -31,7 +40,9 @@ import kotlinx.io.IOException
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertNull
+import kotlin.test.assertTrue
 
 class ExtractionCooldownTest {
     @Test
@@ -70,7 +81,12 @@ class ExtractionCooldownTest {
                     )
                 val resolver = DefaultStreamResolver(extractor, innerTube, networkStateFlow = null)
                 try {
-                    assertNetworkFailure { resolver.resolve("first") }
+                    val failure = assertNetworkFailure { resolver.resolve("first") }
+                    assertEquals(
+                        if (status == HttpStatusCode.TooManyRequests) PlaybackFailureCategory.RATE_LIMIT else PlaybackFailureCategory.NETWORK,
+                        PlaybackFailureClassifier.fromThrowable(failure),
+                    )
+                    assertEquals(if (status == HttpStatusCode.TooManyRequests) 429 else null, failure.findPlaybackHttpStatusCode())
                     assertEquals(if (status == HttpStatusCode.TooManyRequests) 1 else 2, requestedClients.distinct().size)
                     val calls = requestedClients.size
                     assertNetworkFailure { resolver.resolve("second") }
@@ -83,6 +99,39 @@ class ExtractionCooldownTest {
                     Settings.replaceSharedForTest(null)
                 }
             }
+        }
+
+    @Test
+    fun rateLimitRetainsCauseAndDeadlineWithoutRetrippingBlockedAttempts() =
+        runBlocking {
+            var now = 0L
+            val cooldown = ExtractionCooldown(elapsedMs = { now }, wallTimeMs = { 0L })
+            val first = assertRateLimit { cooldown.run { cooldown.response(429, "120", "1") } }
+            assertEquals(120_000L, (first.cause as ExtractionRateLimitException).retryAfterMs)
+            repeat(3) {
+                now += 30_000L
+                val blocked = assertRateLimit { cooldown.run { error("Must not extract") } }
+                assertEquals(120_000L - now, (blocked.cause as ExtractionRateLimitException).retryAfterMs)
+            }
+            now = 119_999L
+            assertRateLimit { cooldown.run { error("Must honor Retry-After") } }
+            now++
+            // An expired circuit can probe; a failed probe uses the next backoff, not a new Retry-After.
+            assertRateLimit { cooldown.run { cooldown.response(429, null, "1") } }
+            now = 129_999L
+            assertRateLimit { cooldown.run { error("Must honor exponential backoff") } }
+            now++
+            val cancelled = CancellationException("caller cancelled")
+            assertEquals(cancelled, assertFailsWith<CancellationException> { cooldown.run { throw cancelled } })
+            assertEquals(1, cooldown.run { 1 })
+            repeat(2) {
+                assertNetworkFailure {
+                    cooldown.run { throw StreamResolveException(StreamResolveException.Reason.NETWORK, "offline", IOException("offline")) }
+                }
+            }
+            val offline = assertNetworkFailure { cooldown.run { error("Offline circuit must be open") } }
+            assertNull(offline.findPlaybackHttpStatusCode())
+            assertEquals(PlaybackFailureCategory.NETWORK, PlaybackFailureClassifier.fromThrowable(offline))
         }
 
     @Test
@@ -121,24 +170,24 @@ class ExtractionCooldownTest {
                         },
                 )
             try {
-                assertNetworkFailure { resolver.resolve("first") }
+                assertRateLimit { resolver.resolve("first") }
                 assertEquals(1, requests)
-                assertNetworkFailure { resolver.resolve("preload") }
-                assertNetworkFailure { resolver.refresh("first") }
-                assertNetworkFailure { resolver.resolveRemote("download", ContentHints(), AudioQuality.AUTO) }
+                assertRateLimit { resolver.resolve("preload") }
+                assertRateLimit { resolver.refresh("first") }
+                assertRateLimit { resolver.resolveRemote("download", ContentHints(), AudioQuality.AUTO) }
                 resolver.prewarm()
                 assertEquals("file:/download", resolver.resolve("local").url)
                 assertEquals(1, extractor.calls)
                 assertEquals(0, extractor.prewarms)
                 assertEquals(1, requests)
                 now = 119_999L
-                assertNetworkFailure { resolver.resolve("first") }
+                assertRateLimit { resolver.resolve("first") }
                 now++
                 status = HttpStatusCode.OK
                 assertEquals("first", resolver.resolve("first").videoId)
                 assertEquals(2, requests)
                 status = HttpStatusCode.TooManyRequests
-                assertNetworkFailure { resolver.resolve("second") }
+                assertRateLimit { resolver.resolve("second") }
                 assertEquals("first", resolver.resolve("first").videoId)
             } finally {
                 resolver.close()
@@ -286,11 +335,28 @@ class ExtractionCooldownTest {
             assertEquals(2, cooldown.run { 2 })
         }
 
-    private suspend fun assertNetworkFailure(block: suspend () -> Any?) {
+    private suspend fun assertNetworkFailure(block: suspend () -> Any?): StreamResolveException {
+        val failure = assertFailsWith<StreamResolveException> { withTimeout(5_000L) { block() } }
+        assertEquals(StreamResolveException.Reason.NETWORK, failure.reason)
+        return failure
+    }
+
+    private suspend fun assertRateLimit(block: suspend () -> Any?): StreamResolveException {
+        val failure = assertNetworkFailure(block)
+        assertEquals(429, failure.findPlaybackHttpStatusCode())
+        assertEquals(PlaybackFailureCategory.RATE_LIMIT, PlaybackFailureClassifier.fromThrowable(failure))
+        assertEquals(Res.string.playback_error_rate_limited, failure.playbackErrorResource(signedIn = false))
+        assertEquals(Res.string.playback_error_rate_limited, failure.playbackErrorResource(signedIn = true))
+        val description = PlaybackErrorMessages.describe(failure)
+        assertTrue(description.contains("HTTP 429"))
+        assertTrue(description.contains("paused for at least"))
+        assertFalse(description.contains("Could not reach"))
+        assertEquals(false, PlaybackNetworkRecovery.handles(PlaybackFailureClassifier.fromThrowable(failure)))
         assertEquals(
-            StreamResolveException.Reason.NETWORK,
-            assertFailsWith<StreamResolveException> { withTimeout(5_000L) { block() } }.reason,
+            PlaybackRecoveryAction.NONE,
+            PlaybackRecoveryPolicy.decide(PlaybackFailureClassifier.fromThrowable(failure), PlaybackRecoveryBudget.starting(0L), 0L).action,
         )
+        return failure
     }
 
     private class RequestingExtractor(
