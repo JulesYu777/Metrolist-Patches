@@ -82,6 +82,16 @@ object PlaybackFailureClassifier {
                     )
                 }
 
+                name == "SSLHandshakeException" -> {
+                    val causes = generateSequence(current) { it.cause?.takeUnless { cause -> cause === it } }.toList()
+                    if (causes.any { it::class.simpleName in TLS_VALIDATION_ERRORS }) return PlaybackFailureCategory.UNKNOWN
+                    if (causes.any { it::class.simpleName == "EOFException" }) return PlaybackFailureCategory.NETWORK
+                }
+
+                name in TLS_VALIDATION_ERRORS -> {
+                    return PlaybackFailureCategory.UNKNOWN
+                }
+
                 name.contains("Timeout", ignoreCase = true) -> {
                     return PlaybackFailureCategory.TIMEOUT
                 }
@@ -101,6 +111,18 @@ object PlaybackFailureClassifier {
         }
         return PlaybackFailureCategory.UNKNOWN
     }
+
+    private val TLS_VALIDATION_ERRORS =
+        setOf(
+            "SSLPeerUnverifiedException",
+            "CertificateException",
+            "CertificateExpiredException",
+            "CertificateNotYetValidException",
+            "CertificateParsingException",
+            "CertificateEncodingException",
+            "CertPathValidatorException",
+            "CertPathBuilderException",
+        )
 
     private val NETWORK_ERRORS =
         setOf("ConnectException", "SocketException", "UnknownHostException", "NoRouteToHostException", "UnresolvedAddressException")
