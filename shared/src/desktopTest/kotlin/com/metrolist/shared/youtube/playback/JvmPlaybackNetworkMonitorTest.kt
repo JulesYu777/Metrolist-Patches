@@ -7,8 +7,14 @@ import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import java.io.IOException
 import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.Proxy
+import java.net.ProxySelector
+import java.net.SocketAddress
 import java.net.SocketException
+import java.net.URI
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.AfterTest
@@ -120,6 +126,118 @@ class JvmPlaybackNetworkMonitorTest {
             )
         assertEquals(snapshot(destinations), snapshot(destinations.reversed()))
     }
+
+    @Test
+    fun systemHttpAndSocksSelectionDoNotRequireLocalServiceDns() {
+        val uri = URI("https://stream.example.test/videoplayback?token=first")
+        val wifi = InetAddress.getByName("192.0.2.2")
+        val loopback = InetAddress.getByName("127.0.0.1")
+        for (type in listOf(Proxy.Type.HTTP, Proxy.Type.SOCKS)) {
+            val proxy = Proxy(type, InetSocketAddress(loopback, 1080))
+            val selectedUris = mutableListOf<URI>()
+            val selector = selector(listOf(proxy)) { selectedUris += it }
+            val state =
+                playbackProxyRouteState(
+                    uri,
+                    mapOf(wifi to "wlan0"),
+                    selector,
+                    resolve = { error("Local DNS unavailable: $it") },
+                    routeAddress = {
+                        assertEquals(loopback, it)
+                        loopback
+                    },
+                )
+            assertTrue(state.connected)
+            assertEquals(listOf(uri), selectedUris)
+        }
+    }
+
+    @Test
+    fun unresolvedProxyNamesAreResolvedWithoutResolvingTheService() {
+        val wifi = InetAddress.getByName("192.0.2.2")
+        val destination = InetAddress.getByName("198.51.100.1")
+        val hosts = mutableListOf<String>()
+        val state =
+            playbackProxyRouteState(
+                URI("https://stream.example.test/audio"),
+                mapOf(wifi to "wlan0"),
+                selector(listOf(Proxy(Proxy.Type.SOCKS, InetSocketAddress.createUnresolved("proxy.example.test", 1080)))),
+                resolve = {
+                    hosts += it
+                    if (it != "proxy.example.test") error("Service DNS unavailable")
+                    listOf(destination)
+                },
+                routeAddress = { wifi },
+            )
+        assertTrue(state.connected)
+        assertEquals(listOf("proxy.example.test"), hosts)
+    }
+
+    @Test
+    fun directAndMultipleProxyFallbacksRemainAvailable() {
+        val uri = URI("https://stream.example.test/audio")
+        val wifi = InetAddress.getByName("192.0.2.2")
+        val failed = InetAddress.getByName("198.51.100.1")
+        val reachable = InetAddress.getByName("198.51.100.2")
+        val first = Proxy(Proxy.Type.HTTP, InetSocketAddress(failed, 8080))
+        val second = Proxy(Proxy.Type.SOCKS, InetSocketAddress(reachable, 1080))
+
+        fun snapshot(proxies: List<Proxy>) =
+            playbackProxyRouteState(
+                uri,
+                mapOf(wifi to "wlan0"),
+                selector(proxies),
+                resolve = { listOf(reachable) },
+                routeAddress = {
+                    if (it == failed) throw SocketException("No route")
+                    wifi
+                },
+            )
+        assertFalse(snapshot(listOf(first)).connected)
+        assertTrue(snapshot(listOf(first, second)).connected)
+        assertTrue(snapshot(listOf(first, Proxy.NO_PROXY)).connected)
+        assertTrue(snapshot(emptyList()).connected)
+        assertEquals(snapshot(emptyList()), snapshot(listOf(Proxy.NO_PROXY)))
+    }
+
+    @Test
+    fun selectedProxyFingerprintIsStableButTracksEndpointAndTypeChanges() {
+        val wifi = InetAddress.getByName("192.0.2.2")
+        val bridge = InetAddress.getByName("192.0.2.3")
+        val destination = InetAddress.getByName("198.51.100.1")
+        val http = Proxy(Proxy.Type.HTTP, InetSocketAddress(destination, 8080))
+        val socks = Proxy(Proxy.Type.SOCKS, InetSocketAddress(destination, 1080))
+
+        fun snapshot(
+            proxies: List<Proxy>,
+            url: String = "https://stream.example.test/audio?token=first",
+            interfaces: Map<InetAddress, String> = mapOf(wifi to "wlan0"),
+        ) = playbackProxyRouteState(URI(url), interfaces, selector(proxies), { error("DNS unavailable") }, { wifi })
+        val original = snapshot(listOf(http, socks))
+        assertEquals(original, snapshot(listOf(socks, http, http)))
+        assertEquals(original, snapshot(listOf(http, socks), "https://another.example.test/audio?token=second"))
+        assertEquals(original, snapshot(listOf(http, socks), interfaces = mapOf(wifi to "wlan0", bridge to "docker0")))
+        assertNotEquals(snapshot(listOf(http)), snapshot(listOf(Proxy(Proxy.Type.HTTP, InetSocketAddress(destination, 8081)))))
+        assertNotEquals(snapshot(listOf(http)), snapshot(listOf(Proxy(Proxy.Type.SOCKS, InetSocketAddress(destination, 8080)))))
+        assertNotEquals(snapshot(listOf(http)), snapshot(listOf(Proxy(Proxy.Type.HTTP, InetSocketAddress(bridge, 8080)))))
+    }
+
+    private fun selector(
+        proxies: List<Proxy>,
+        onSelect: (URI) -> Unit = {},
+    ): ProxySelector =
+        object : ProxySelector() {
+            override fun select(uri: URI): List<Proxy> {
+                onSelect(uri)
+                return proxies
+            }
+
+            override fun connectFailed(
+                uri: URI,
+                sa: SocketAddress,
+                ioe: IOException,
+            ) = Unit
+        }
 
     @Test
     fun retriesAfterSnapshotFailure() {

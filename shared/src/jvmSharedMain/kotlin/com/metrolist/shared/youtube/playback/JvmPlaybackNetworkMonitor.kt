@@ -1,5 +1,6 @@
 package com.metrolist.shared.youtube.playback
 
+import com.metrolist.shared.network.sharedOkHttpClient
 import com.metrolist.shared.utils.Logger
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -15,6 +16,8 @@ import java.net.DatagramSocket
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.NetworkInterface
+import java.net.Proxy
+import java.net.ProxySelector
 import java.net.URI
 import java.security.MessageDigest
 import kotlin.time.Duration.Companion.milliseconds
@@ -91,18 +94,45 @@ private fun snapshotNetworkState(playbackUrl: String?): PlaybackNetworkState {
             ?.toList()
             .orEmpty()
             .filter { network -> runCatching { network.isUp }.getOrDefault(false) }
-    val proxies =
-        listOf("https", "http", "socks").mapNotNull { scheme ->
-            System.getProperty("$scheme.proxyHost")?.takeIf(String::isNotBlank)?.let { host ->
-                host to System.getProperty("$scheme.proxyPort").orEmpty()
+    val uri =
+        runCatching { playbackUrl?.let(::URI) }.getOrNull()
+            ?.takeIf { it.host != null && (it.scheme == "https" || it.scheme == "http") }
+            ?: URI("https://music.youtube.com")
+    val addresses = interfaces.flatMap { network -> network.inetAddresses.toList().map { it to network.name } }.toMap()
+    return playbackProxyRouteState(uri, addresses, sharedOkHttpClient.proxySelector)
+}
+
+internal fun playbackProxyRouteState(
+    uri: URI,
+    interfacesByAddress: Map<InetAddress, String>,
+    proxySelector: ProxySelector,
+    resolve: (String) -> List<InetAddress> = { InetAddress.getAllByName(it).toList() },
+    routeAddress: (InetAddress) -> InetAddress = ::playbackRouteAddress,
+): PlaybackNetworkState {
+    // Match OkHttp's DIRECT fallback when the selector supplies no routes.
+    val proxies = proxySelector.select(uri).orEmpty().ifEmpty { listOf(Proxy.NO_PROXY) }
+    val hosts =
+        proxies.mapNotNull { proxy ->
+            if (proxy.type() == Proxy.Type.DIRECT) {
+                uri.host
+            } else {
+                (proxy.address() as? InetSocketAddress)?.let { it.address?.hostAddress ?: it.hostString }
             }
         }
-    val hosts =
-        proxies.map { it.first }.ifEmpty {
-            listOf(runCatching { playbackUrl?.let(::URI)?.host }.getOrNull() ?: "music.youtube.com")
-        }
-    val addresses = interfaces.flatMap { network -> network.inetAddresses.toList().map { it to network.name } }.toMap()
-    return playbackRouteState(hosts, addresses, proxies.joinToString())
+    val configuration =
+        proxies.map { proxy ->
+            val address = proxy.address() as? InetSocketAddress
+            "${proxy.type()}:${address?.hostString.orEmpty()}:${address?.port ?: ""}"
+        }.distinct().sorted().joinToString(";")
+    val proxyAddresses =
+        proxies.mapNotNull { (it.address() as? InetSocketAddress)?.address }.associateBy { it.hostAddress }
+    return playbackRouteState(
+        hosts,
+        interfacesByAddress,
+        configuration,
+        resolve = { host -> proxyAddresses[host]?.let(::listOf) ?: resolve(host) },
+        routeAddress = routeAddress,
+    )
 }
 
 internal fun playbackRouteState(
