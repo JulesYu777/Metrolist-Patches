@@ -8,6 +8,10 @@
 
 ---
 
+补丁版本：`14.0.1-patch.1+community`。Windows 构建步骤、服务配置差异及自动打包条件见 [构建说明](docs/patches/BUILD.md)。
+
+---
+
 <div style="display: flex; gap: 1rem;">
   <img src="fastlane/metadata/android/en-US/images/icon.png" alt="Metrolist app icon" width="200" height="200" />
   <div>

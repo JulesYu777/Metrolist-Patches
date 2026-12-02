@@ -1,0 +1,124 @@
+name: Build Metrolist Patch
+
+on:
+  workflow_dispatch:
+  workflow_run:
+    workflows: [Windows Verification]
+    types: [completed]
+    branches: [main]
+
+permissions:
+  contents: read
+  actions: read
+  checks: read
+
+concurrency:
+  group: patch-windows-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  package:
+    name: Windows x64 patch package
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.head_repository.full_name == github.repository &&
+       github.event.workflow_run.head_branch == 'main')
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      PATCH_SOURCE_SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
+    steps:
+      - name: Check out verified source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ env.PATCH_SOURCE_SHA }}
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Require successful Windows verification for this commit
+        shell: python
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          import os
+          import sys
+          sys.path.insert(0, '.github/scripts')
+          from release_verification import CHECKS, verify_run
+          print(verify_run(os.environ['GITHUB_REPOSITORY'], os.environ['PATCH_SOURCE_SHA'], *CHECKS['windows']))
+
+      - name: Prepare CI Gradle
+        uses: ./.github/actions/prepare-ci-gradle
+        with:
+          cache-scope: patch-windows-x64
+          persist-configuration-cache: 'false'
+
+      - name: Set up .NET SDK
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6
+        with:
+          global-json-file: metro-wv2-helper/global.json
+
+      - name: Test and build Windows login helper
+        shell: pwsh
+        working-directory: metro-wv2-helper
+        run: |
+          dotnet run --project tests/LoginCompletion.Tests.csproj --configuration Release
+          if ($LASTEXITCODE -ne 0) { throw 'Windows login helper tests failed' }
+          dotnet publish metro-wv2-helper.csproj --configuration Release --runtime win-x64 --self-contained true --output ../desktopApp/src/desktopMain/resources/windows '-p:PublishSingleFile=true' '-p:IncludeNativeLibrariesForSelfExtract=true' '-p:DebugType=None' '-p:DebugSymbols=false' '-p:PublishReadyToRun=true'
+          if ($LASTEXITCODE -ne 0) { throw 'Windows login helper build failed' }
+
+      - name: Build complete patch ZIP
+        shell: pwsh
+        run: |
+          ./gradlew.bat :desktopApp:assembleWindowsRelease '-Pmetrolist.debug=false' '-Pmetrolist.desktop.arch=x86_64' "-Pmetrolist.sourceRevision=$env:PATCH_SOURCE_SHA" --no-daemon --no-configuration-cache --no-scan
+          if ($LASTEXITCODE -ne 0) { throw 'Patch package build failed' }
+
+      - name: Include license and source information
+        shell: python
+        run: |
+          import hashlib
+          import os
+          from pathlib import Path
+          from zipfile import ZipFile
+          source = os.environ['PATCH_SOURCE_SHA']
+          repository = os.environ['GITHUB_REPOSITORY']
+          version = next(line.split('=', 1)[1] for line in Path('gradle.properties').read_text().splitlines() if line.startswith('appVersion='))
+          notice = (
+              f'Metrolist patch (unofficial) {version}\n'
+              'Based on Metrolist v14.0.1. Original contributors and GPL-3.0 license retained.\n'
+              f'Source commit: {source}\nhttps://github.com/{repository}/tree/{source}\n'
+              f'git clone --recurse-submodules https://github.com/{repository}.git\n'
+              f'git checkout {source}\ngit submodule update --init --recursive\n'
+              'Build instructions: docs/patches/BUILD.md\n'
+          )
+          archive = Path('dist/Metrolist-Desktop-Windows.zip')
+          with ZipFile(archive, 'a') as package:
+              package.write('LICENSE', 'PATCH-LICENSE.txt')
+              package.writestr('METROLIST-PATCH.txt', notice)
+          Path('dist/METROLIST-PATCH.txt').write_text(notice, encoding='utf-8')
+          with archive.open('rb') as package_bytes:
+              digest = hashlib.file_digest(package_bytes, 'sha256').hexdigest()
+          Path('dist/SHA256SUMS.txt').write_text(f'{digest}  {archive.name}\n', encoding='utf-8')
+
+      - name: Verify final ZIP launch and shutdown
+        shell: pwsh
+        run: |
+          python scripts/desktop_smoke.py dist/Metrolist-Desktop-Windows.zip --output build/patch-smoke
+          if ($LASTEXITCODE -ne 0) { throw 'Final patch ZIP smoke test failed' }
+
+      - name: Upload verified patch package
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: Metrolist-Patch-Windows-x64
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload launch evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: patch-windows-launch-evidence
+          path: build/patch-smoke
+          if-no-files-found: ignore
+          retention-days: 7
