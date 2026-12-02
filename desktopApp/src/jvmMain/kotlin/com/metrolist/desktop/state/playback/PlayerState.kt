@@ -2864,7 +2864,12 @@ object PlayerState {
                 if (!isCurrentPlaybackTransition(generation)) return@launch
                 pendingResumePosition = resumePosition?.let { playableTrack.id to it }
                 if (playCastTrack(playableTrack, generation, !startPaused, resumePosition ?: 0L)) return@launch
-                val preparePaused = startPaused || resumePosition != null
+                val pendingTransitionId =
+                    player.beginPendingPlayback(
+                        playableTrack,
+                        resumePlayback = desiredPlayback.value,
+                        holdForSeek = resumePosition != null,
+                    )
                 val forcedClientId = forcedPlaybackClientId()
                 val localResource =
                     withContext(Dispatchers.IO) {
@@ -2879,7 +2884,6 @@ object PlayerState {
                         null
                     }
                 if (!isCurrentPlaybackTransition(generation)) return@launch
-                val pendingTransitionId = player.beginPendingPlayback(playableTrack)
                 if (currentTrack?.id != playableTrack.id || history.currentSongId != playableTrack.id) {
                     LyricsState.clearLyrics()
                     val shouldFetchLyrics =
@@ -2895,7 +2899,7 @@ object PlayerState {
                 video.setResolving(true)
                 if (localResource != null) {
                     val played =
-                        withContext(Dispatchers.IO) { player.playPending(playableTrack, localResource, pendingTransitionId, preparePaused) }
+                        withContext(Dispatchers.IO) { player.playPending(playableTrack, localResource, pendingTransitionId) }
                     if (played) {
                         attachBackgroundVideoResource(playableTrack, generation)
                         Logger.i("PlayerState", "Started local playback")
@@ -2906,7 +2910,7 @@ object PlayerState {
                     val played =
                         withContext(
                             Dispatchers.IO,
-                        ) { player.playPending(playableTrack, cachedResource, pendingTransitionId, preparePaused) }
+                        ) { player.playPending(playableTrack, cachedResource, pendingTransitionId) }
                     if (played) {
                         attachBackgroundVideoResource(playableTrack, generation)
                         Logger.i("PlayerState", "Started cached playback")
@@ -2925,7 +2929,7 @@ object PlayerState {
                         }
                         val played =
                             withContext(Dispatchers.IO) {
-                                player.playPending(liveTrack, resource, pendingTransitionId, preparePaused)
+                                player.playPending(liveTrack, resource, pendingTransitionId)
                             }
                         if (played) {
                             onTrackPlaybackStarted(liveTrack, resource, generation)
@@ -3013,7 +3017,12 @@ object PlayerState {
             val pendingTransitionId =
                 withContext(Dispatchers.Main) {
                     if (!isCurrent()) return@withContext null
-                    val pendingTransitionId = if (stagedQueue == null) player.beginPendingPlayback(playableTrack) else null
+                    val pendingTransitionId =
+                        if (stagedQueue == null) {
+                            player.beginPendingPlayback(playableTrack, resumePlayback = !startPaused)
+                        } else {
+                            null
+                        }
                     if (pendingTransitionId != null) {
                         if (currentTrack?.id != playableTrack.id || history.currentSongId != playableTrack.id) {
                             LyricsState.clearLyrics()

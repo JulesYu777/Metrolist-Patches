@@ -11,8 +11,10 @@ import com.metrolist.shared.settings.Settings
 import com.metrolist.shared.state.PodcastPlaybackProgress
 import com.metrolist.shared.youtube.playback.PlaybackResource
 import com.russhwolf.settings.MapSettings
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
@@ -202,6 +204,162 @@ class MusicPlayerRestoreTest {
                 player.release()
                 Files.deleteIfExists(file)
             }
+        }
+    }
+
+    @Test
+    fun pendingSelectionRetainsCommandsWhileTheResourceIsResolving() =
+        runBlocking {
+            val file = Files.createTempFile("metrolist-resolving-intent", ".wav")
+            try {
+                Files.write(file, silentWav(samples = 8_000 * 10))
+                for (playing in listOf(false, true)) {
+                    val player = MusicPlayer(rendererFactory = ::testAudioRenderer)
+                    val resolved = CompletableDeferred<PlaybackResource>()
+                    val song = SongItem("resolving", "Resolving", null, emptyList(), null)
+                    val transition = player.beginPendingPlayback(song, resumePlayback = !playing)
+                    val load = async(Dispatchers.IO) { player.playPending(song, resolved.await(), transition) }
+                    try {
+                        if (playing) player.resume() else player.pause()
+                        resolved.complete(resource(song.id, file.toString()))
+                        assertTrue(withTimeout(5_000L) { load.await() })
+                        assertTrue(player.playbackReady)
+                        assertEquals(playing, player.wantsPlayback)
+                    } finally {
+                        load.cancel()
+                        load.join()
+                        player.release()
+                    }
+                }
+            } finally {
+                Files.deleteIfExists(file)
+            }
+        }
+
+    @Test
+    fun pendingSelectionRetainsCommandsBetweenIoDispatchAndPlayerReplacement() =
+        runBlocking {
+            val file = Files.createTempFile("metrolist-handoff-intent", ".wav")
+            try {
+                Files.write(file, silentWav(samples = 8_000 * 10))
+                for (playing in listOf(false, true)) {
+                    val player = MusicPlayer(rendererFactory = ::testAudioRenderer)
+                    val entered = CountDownLatch(1)
+                    val proceed = CountDownLatch(1)
+                    val firstCheck = AtomicBoolean(true)
+                    val song = SongItem("handoff", "Handoff", null, emptyList(), null)
+                    val transition = player.beginPendingPlayback(song, resumePlayback = !playing)
+                    val load =
+                        async(Dispatchers.IO) {
+                            player.playPending(song, resource(song.id, file.toString()), transition) {
+                                if (firstCheck.compareAndSet(true, false)) {
+                                    entered.countDown()
+                                    check(proceed.await(5, TimeUnit.SECONDS))
+                                }
+                                true
+                            }
+                        }
+                    try {
+                        assertTrue(entered.await(5, TimeUnit.SECONDS))
+                        if (playing) player.resume() else player.pause()
+                        proceed.countDown()
+                        assertTrue(withTimeout(5_000L) { load.await() })
+                        assertEquals(playing, player.wantsPlayback)
+                    } finally {
+                        proceed.countDown()
+                        load.cancel()
+                        load.join()
+                        player.release()
+                    }
+                }
+            } finally {
+                Files.deleteIfExists(file)
+            }
+        }
+
+    @Test
+    fun explicitSelectionIntentOverridesThePreviousTrackState() {
+        val file = Files.createTempFile("metrolist-selection-intent", ".wav")
+        val player = MusicPlayer(rendererFactory = ::testAudioRenderer)
+        try {
+            Files.write(file, silentWav(samples = 8_000 * 10))
+            val song = SongItem("selected", "Selected", null, emptyList(), null)
+            for (playing in listOf(true, false)) {
+                player.play(song, resource(song.id, file.toString()), startPaused = playing)
+                assertEquals(!playing, player.wantsPlayback)
+                val selected = song.copy(id = "next-$playing")
+                val transition = player.beginPendingPlayback(selected, resumePlayback = playing)
+                assertTrue(player.playPending(selected, file.toString(), transition))
+                assertEquals(playing, player.wantsPlayback)
+            }
+        } finally {
+            player.release()
+            Files.deleteIfExists(file)
+        }
+    }
+
+    @Test
+    fun pendingPodcastWaitsForSeekAndThenUsesTheLatestIntent() {
+        val file = Files.createTempFile("metrolist-podcast-intent", ".wav")
+        try {
+            Files.write(file, silentWav(samples = 8_000 * 10))
+            for (playing in listOf(false, true)) {
+                val output = TestPlaybackLine()
+                val player = MusicPlayer(rendererFactory = { rate, channels -> AudioRenderer(rate, channels, output.line) })
+                try {
+                    val song = SongItem("episode", "Episode", null, emptyList(), null)
+                    val transition = player.beginPendingPlayback(song, resumePlayback = true, holdForSeek = true)
+                    assertTrue(player.playPending(song, file.toString(), transition))
+                    assertTrue(player.playbackReady)
+                    assertFalse(output.line.isRunning)
+                    player.pause()
+                    if (playing) player.resume()
+                    assertEquals(playing, player.wantsPlayback)
+                    assertFalse(output.line.isRunning, "Resume must not start the episode at zero before its saved seek")
+                    player.seekTo(2_000L)
+                    assertEquals(playing, player.wantsPlayback)
+                    if (playing) output.awaitBuffered() else assertFalse(output.line.isRunning)
+                } finally {
+                    player.release()
+                }
+            }
+        } finally {
+            Files.deleteIfExists(file)
+        }
+    }
+
+    @Test
+    fun recoveryClearsThePendingSeekHoldAndRetainsAPause() {
+        val file = Files.createTempFile("metrolist-recovery-intent", ".wav")
+        lateinit var output: TestPlaybackLine
+        val player =
+            MusicPlayer(rendererFactory = { rate, channels ->
+                output = TestPlaybackLine()
+                AudioRenderer(rate, channels, output.line)
+            })
+        try {
+            Files.write(file, silentWav(samples = 8_000 * 10))
+            val song = SongItem("episode", "Episode", null, emptyList(), null)
+            val audio = resource(song.id, file.toString())
+            val transition = player.beginPendingPlayback(song, resumePlayback = true, holdForSeek = true)
+            assertTrue(player.playPending(song, audio, transition))
+            player.pause()
+            assertTrue(
+                player.playRecovered(
+                    song,
+                    audio,
+                    positionMs = 2_000L,
+                    resumePlayback = true,
+                    recoveryPlaybackInstanceId = player.currentPlaybackInstanceId,
+                ),
+            )
+            assertFalse(player.wantsPlayback)
+            player.resume()
+            assertTrue(player.wantsPlayback)
+            output.awaitBuffered()
+        } finally {
+            player.release()
+            Files.deleteIfExists(file)
         }
     }
 

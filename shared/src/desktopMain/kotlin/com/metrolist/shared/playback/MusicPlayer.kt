@@ -196,6 +196,8 @@ class MusicPlayer(
     val isStalled: StateFlow<Boolean> = _isStalled.asStateFlow()
 
     private var pendingPlaybackIntent: Boolean? = null
+    private var pendingPlaybackIntentIsExplicit = false
+    private var pendingPlaybackHeldForSeek = false
 
     val wantsPlayback: Boolean
         get() = controllerClock?.playback?.playing ?: synchronized(playerLock) { pendingPlaybackIntent ?: audioPlayer.wantsPlayback }
@@ -556,11 +558,19 @@ class MusicPlayer(
                     _currentPlaybackResource.value = null
                     false
                 } else if (!prepared) {
-                    reportPrepareFailure(videoId, playbackInstanceId, playbackPlayer.prepareFailure, resumePlayback = !startPaused)
+                    reportPrepareFailure(
+                        videoId,
+                        playbackInstanceId,
+                        playbackPlayer.prepareFailure,
+                        resumePlayback = pendingPlaybackIntent ?: !startPaused,
+                    )
                     false
                 } else {
-                    if (pendingPlaybackIntent == true) playbackPlayer.resume()
-                    pendingPlaybackIntent = null
+                    if (!pendingPlaybackHeldForSeek) {
+                        if (pendingPlaybackIntent == true) playbackPlayer.resume()
+                        pendingPlaybackIntent = null
+                        pendingPlaybackIntentIsExplicit = false
+                    }
                     true
                 }
             }
@@ -760,6 +770,10 @@ class MusicPlayer(
                 }
                 val old = audioPlayer
                 if (interruptedSource === old) resumeCommittedPlayback = old.wantsPlayback
+                if (recoveryPlaybackInstanceId != null) pendingPlaybackIntent?.let { resumeCommittedPlayback = it }
+                pendingPlaybackIntent = null
+                pendingPlaybackIntentIsExplicit = false
+                pendingPlaybackHeldForSeek = false
                 if (warmingReplacement) old.pauseForHandoff()
                 if (recoveryPlaybackInstanceId == null) {
                     stoppedPlayback = currentPlaybackInstanceId.takeIf { it > 0L }?.let { it to old.getCurrentPosition() }
@@ -870,7 +884,10 @@ class MusicPlayer(
             profileId = currentPlaybackResource.value?.profileId,
         )
         synchronized(playerLock) {
-            if (pendingPlaybackIntent != null) pendingPlaybackIntent = false
+            if (pendingPlaybackIntent != null) {
+                pendingPlaybackIntent = false
+                pendingPlaybackIntentIsExplicit = true
+            }
             audioPlayer.pause()
             if (isCrossfading) nextPlayer?.pause()
         }
@@ -885,8 +902,11 @@ class MusicPlayer(
             profileId = currentPlaybackResource.value?.profileId,
         )
         synchronized(playerLock) {
-            if (pendingPlaybackIntent != null) pendingPlaybackIntent = true
-            audioPlayer.resume()
+            if (pendingPlaybackIntent != null) {
+                pendingPlaybackIntent = true
+                pendingPlaybackIntentIsExplicit = true
+            }
+            if (!pendingPlaybackHeldForSeek) audioPlayer.resume()
             if (isCrossfading && !nextStartsPaused) nextPlayer?.resume()
         }
     }
@@ -895,9 +915,17 @@ class MusicPlayer(
         stopPlayback(replacementSong = null)
     }
 
-    fun beginPendingPlayback(song: SongItem): Long = stopPlayback(replacementSong = song)
+    fun beginPendingPlayback(
+        song: SongItem,
+        resumePlayback: Boolean? = null,
+        holdForSeek: Boolean = false,
+    ): Long = stopPlayback(replacementSong = song, resumePlayback = resumePlayback, holdForSeek = holdForSeek)
 
-    private fun stopPlayback(replacementSong: SongItem?): Long {
+    private fun stopPlayback(
+        replacementSong: SongItem?,
+        resumePlayback: Boolean? = null,
+        holdForSeek: Boolean = false,
+    ): Long {
         controllerClock = null
         cancelNext()
         var stoppedPlayback: Pair<Long, Long>? = null
@@ -911,7 +939,10 @@ class MusicPlayer(
             recoveryReportingFloor = null
             _currentPlaybackResource.value = null
             activeAudioIsLocal = false
-            pendingPlaybackIntent = if (replacementSong != null) pendingPlaybackIntent ?: audioPlayer.wantsPlayback else null
+            pendingPlaybackIntent =
+                if (replacementSong != null) resumePlayback ?: pendingPlaybackIntent ?: audioPlayer.wantsPlayback else null
+            pendingPlaybackIntentIsExplicit = replacementSong != null && resumePlayback != null
+            pendingPlaybackHeldForSeek = replacementSong != null && holdForSeek
             audioPlayer.closeAsync()
             _loadError.value = null
             _loadFailure.value = null
@@ -947,7 +978,16 @@ class MusicPlayer(
             toPositionMs = position,
             continuePlaying = playbackPlayer.wantsPlayback,
         )
-        playbackPlayer.seekTo(position)
+        synchronized(playerLock) {
+            if (audioPlayer !== playbackPlayer || currentPlaybackInstanceId != playbackInstanceId) return
+            playbackPlayer.seekTo(position)
+            if (pendingPlaybackHeldForSeek && playbackPlayer.isPrepared) {
+                pendingPlaybackHeldForSeek = false
+                if (pendingPlaybackIntent == true) playbackPlayer.resume()
+                pendingPlaybackIntent = null
+                pendingPlaybackIntentIsExplicit = false
+            }
+        }
     }
 
     fun finishInterruptedPlayback(
@@ -1173,6 +1213,9 @@ class MusicPlayer(
                 recoveryReportingFloor = null
                 _currentPlaybackResource.value = null
                 activeAudioIsLocal = false
+                pendingPlaybackIntent = null
+                pendingPlaybackIntentIsExplicit = false
+                pendingPlaybackHeldForSeek = false
                 releasedPlayer = audioPlayer
                 stopped
             }
@@ -1812,7 +1855,14 @@ class MusicPlayer(
                 }
                 stoppedPlayback = currentPlaybackInstanceId.takeIf { it > 0L }?.let { it to audioPlayer.getCurrentPosition() }
                 previousPlayer = audioPlayer
-                pendingPlaybackIntent = !startPaused
+                // Legacy callers supply their initial intent at playPending; newer commands during resolution win.
+                if (expectedPendingTransitionId == null || !pendingPlaybackIntentIsExplicit) {
+                    pendingPlaybackIntent = !startPaused
+                }
+                if (expectedPendingTransitionId == null) {
+                    pendingPlaybackIntentIsExplicit = false
+                    pendingPlaybackHeldForSeek = false
+                }
                 audioPlayer =
                     createAudioPlayer().also {
                         it.videoEnabled = videoEnabled
