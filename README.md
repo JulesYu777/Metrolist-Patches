@@ -1,3 +1,13 @@
+# Metrolist 补丁（非官方）
+
+本仓库是 [JulesYu777/Metrolist-Patches](https://github.com/JulesYu777/Metrolist-Patches)，用于记录和维护 Metrolist 的播放稳定性与 Windows 验证补丁。它不是 Metrolist 官方发行仓库。
+
+基于官方 [v14.0.1](https://github.com/MetrolistGroup/Metrolist/releases/tag/v14.0.1)，源码基线为 [`c7b6590d3b45d5acd1875608794fb8aef37b8d49`](https://github.com/MetrolistGroup/Metrolist/commit/c7b6590d3b45d5acd1875608794fb8aef37b8d49)。沿用 [GNU GPL v3](LICENSE)，保留上游版权、原贡献者归属及下方原始 README。下方的官方发布链接和徽章仍指向上游，不代表本仓库已发布补丁安装包。
+
+**当前状态：运行时补丁正在实施与独立审查，尚未完成实际 Gradle 构建、Windows 窗口或播放端到端验证。** CI 补丁已提交并通过针对性的 Python 测试。逐项进度和验证范围见 [补丁进度](docs/patches/PROGRESS.md)。
+
+---
+
 <div style="display: flex; gap: 1rem;">
   <img src="fastlane/metadata/android/en-US/images/icon.png" alt="Metrolist app icon" width="200" height="200" />
   <div>
