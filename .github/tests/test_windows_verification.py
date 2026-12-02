@@ -16,18 +16,30 @@ class WindowsVerificationTest(unittest.TestCase):
             report = Path(directory) / "TEST-credentials.xml"
             with self.assertRaisesRegex(ValueError, "exactly one"):
                 results.verify(directory)
-            for status in ("", "<skipped/>", "<failure/>", "<error/>"):
-                with self.subTest(status=status):
-                    report.write_text(
-                        f'<testsuite><testcase classname="{results.TEST_CLASS}" '
-                        f'name="{results.TEST_NAME}">{status}</testcase></testsuite>',
-                        encoding="utf-8",
-                    )
-                    if status:
-                        with self.assertRaisesRegex(ValueError, "did not execute successfully"):
+            for name in (results.TEST_NAME, f"{results.TEST_NAME}[desktop]"):
+                for status in ("", "<skipped/>", "<failure/>", "<error/>"):
+                    with self.subTest(name=name, status=status):
+                        report.write_text(
+                            f'<testsuite><testcase classname="{results.TEST_CLASS}" '
+                            f'name="{name}">{status}</testcase></testsuite>',
+                            encoding="utf-8",
+                        )
+                        if status:
+                            with self.assertRaisesRegex(ValueError, "did not execute successfully"):
+                                results.verify(directory)
+                        else:
                             results.verify(directory)
-                    else:
-                        results.verify(directory)
+
+    def test_other_kotlin_target_does_not_count_as_windows_evidence(self):
+        with tempfile.TemporaryDirectory() as directory:
+            report = Path(directory) / "TEST-credentials.xml"
+            report.write_text(
+                f'<testsuite><testcase classname="{results.TEST_CLASS}" '
+                f'name="{results.TEST_NAME}[android]"/></testsuite>',
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "exactly one"):
+                results.verify(directory)
 
     def test_unrelated_or_duplicate_results_do_not_count_as_dpapi_evidence(self):
         with tempfile.TemporaryDirectory() as directory:

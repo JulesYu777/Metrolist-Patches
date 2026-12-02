@@ -13,7 +13,7 @@ TEST_NAME = "windowsDpapiRoundTripsAllCredentialsAcrossRepeatedWrites"
 def verify(directory):
     cases = [case for report in Path(directory).glob("TEST-*.xml")
              for case in ET.parse(report).iter("testcase")
-             if case.get("classname") == TEST_CLASS and case.get("name") == TEST_NAME]
+             if case.get("classname") == TEST_CLASS and case.get("name") in (TEST_NAME, f"{TEST_NAME}[desktop]")]
     if len(cases) != 1:
         raise ValueError("Expected exactly one Windows DPAPI test result")
     if any(cases[0].find(status) is not None for status in ("skipped", "failure", "error")):

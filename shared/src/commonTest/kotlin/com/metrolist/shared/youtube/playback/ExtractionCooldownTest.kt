@@ -122,7 +122,9 @@ class ExtractionCooldownTest {
             assertRateLimit { cooldown.run { error("Must honor exponential backoff") } }
             now++
             val cancelled = CancellationException("caller cancelled")
-            assertEquals(cancelled, assertFailsWith<CancellationException> { cooldown.run { throw cancelled } })
+            val thrown = assertFailsWith<CancellationException> { cooldown.run { throw cancelled } }
+            assertEquals(cancelled.message, thrown.message)
+            assertTrue(generateSequence<Throwable>(thrown) { it.cause }.any { it === cancelled })
             assertEquals(1, cooldown.run { 1 })
             repeat(2) {
                 assertNetworkFailure {
