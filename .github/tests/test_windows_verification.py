@@ -61,6 +61,23 @@ class WindowsVerificationTest(unittest.TestCase):
         self.assertIn('"$env:PACKAGE_ZIP"', launch)
         self.assertIn("runner: windows-latest", workflow)
 
+    def test_forks_do_not_automatically_allocate_upstream_runners(self):
+        workflows = ROOT / ".github/workflows"
+        for name, job in (("ci.yml", "changes"), ("nightly.yml", "version")):
+            text = (workflows / name).read_text()
+            entry = text.split(f"  {job}:\n", 1)[1].split("    runs-on:", 1)[0]
+            self.assertIn("github.repository == 'MetrolistGroup/Metrolist' || github.event_name == 'workflow_dispatch'", entry)
+        for name, job in (("release.yml", "prepare"), ("reporter-labels.yml", "label")):
+            text = (workflows / name).read_text()
+            entry = text.split(f"  {job}:\n", 1)[1].split("    runs-on:", 1)[0]
+            self.assertIn("github.repository == 'MetrolistGroup/Metrolist'", entry)
+        verification = (workflows / "verify-windows.yml").read_text()
+        self.assertNotIn("github.repository ==", verification)
+        for name in ("build-android.yml", "build-desktop.yml", "build-desktop-native.yml", "build-ios.yml"):
+            text = (workflows / name).read_text()
+            self.assertIn("  workflow_dispatch:", text)
+            self.assertNotIn("github.repository ==", text)
+
 
 if __name__ == "__main__":
     unittest.main()

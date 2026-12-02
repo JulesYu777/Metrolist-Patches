@@ -93,6 +93,10 @@ class CIWorkflowTest(unittest.TestCase):
             scheduled = set()
             for name, body in jobs.items():
                 condition = re.search(r"^    if: (.*)$", body, re.M)
+                if name == "changes":
+                    self.assertEqual(condition[1], "github.repository == 'MetrolistGroup/Metrolist' || github.event_name == 'workflow_dispatch'")
+                    scheduled.add(name)  # These path-selection cases model the canonical repository.
+                    continue
                 if not condition or selected[re.search(r"outputs.([\w-]+)", condition[1])[1]]:
                     scheduled.add(name)
             self.assertEqual(scheduled, expected, paths)

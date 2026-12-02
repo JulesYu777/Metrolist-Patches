@@ -20,7 +20,7 @@ concurrency:
 jobs:
   version:
     name: Resolve nightly version
-    if: github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main' && (github.repository == 'MetrolistGroup/Metrolist' || github.event_name == 'workflow_dispatch')
     runs-on: blacksmith-2vcpu-ubuntu-2604
     timeout-minutes: 5
     outputs:

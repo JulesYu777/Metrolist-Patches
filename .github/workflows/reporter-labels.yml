@@ -8,6 +8,7 @@ permissions:
 jobs:
   label:
     if: >-
+      github.repository == 'MetrolistGroup/Metrolist' &&
       !github.event.issue.pull_request &&
       github.event.comment.user.type == 'User' &&
       github.event.issue.user.id == github.event.comment.user.id &&

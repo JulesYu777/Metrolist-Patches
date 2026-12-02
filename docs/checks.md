@@ -296,6 +296,8 @@ Each attempted launch uploads a `desktop-smoke-<platform>-<arch>` artifact, with
 
 ## CI path selection
 
+Forks automatically run only `verify-windows.yml`. The upstream CI, Nightly, tag publication and reporter-label jobs check the canonical repository before allocating organization runners. Manual CI, Nightly and package dispatches remain available, but still require their configured runners and release credentials. The independent Windows backend workflow uses GitHub-hosted runners and needs no service secrets.
+
 [CI](../.github/workflows/ci.yml) handles PRs and pushes to main with one selection job. That job also runs the cheap repository checks, including translation validation. Docs-only changes stop there. New runs cancel unfinished checks for the same PR or branch.
 
 `.github/scripts/ci_paths.py` owns the path rules. Common production code and Compose resources select Android, desktop and iOS. Common tests and JVM shared sources select Android and desktop. Platform source sets select their platform. Gradle scripts, catalogs, wrapper files, shared actions, release workflows and unknown paths select every platform. Deleted paths and both sides of renames count. An unreadable diff selects every platform. Version-only release bumps reuse the source revision's checks through the [release gate](releasing.md#reuse-verification).
